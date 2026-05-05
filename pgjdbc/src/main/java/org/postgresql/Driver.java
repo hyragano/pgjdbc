@@ -157,13 +157,13 @@ public class Driver implements java.sql.Driver {
     // neither case can throw SecurityException.
     ClassLoader cl = getClass().getClassLoader();
     if (cl == null) {
-      LOGGER.log(Level.FINE, "Can't find our classloader for the Driver; "
+      LOGGER.log(Level.FINE, "Can''t find our classloader for the Driver; "
           + "attempt to use the system class loader");
       cl = ClassLoader.getSystemClassLoader();
     }
 
     if (cl == null) {
-      LOGGER.log(Level.WARNING, "Can't find a classloader for the Driver; not loading driver "
+      LOGGER.log(Level.WARNING, "Can''t find a classloader for the Driver; not loading driver "
           + "configuration from org/postgresql/driverconfig.properties");
       return merged; // Give up on finding defaults.
     }
@@ -330,7 +330,8 @@ public class Driver implements java.sql.Driver {
    *  due to a security issue
    * @param props Connection Properties
    */
-  private void setupLoggerFromProperties(final Properties props) {
+  @SuppressWarnings({"MethodCanBeStatic", "UnusedMethod"})
+  private void setupLoggerFromProperties(@SuppressWarnings("UnusedVariable") Properties props) {
   }
 
   /**
@@ -364,7 +365,8 @@ public class Driver implements java.sql.Driver {
           if (conn != null) {
             try {
               conn.close();
-            } catch (SQLException e) {
+            } catch (SQLException ignored) {
+              // TODO: should we rethrow it?
             }
           }
         } else {
@@ -383,7 +385,7 @@ public class Driver implements java.sql.Driver {
      * @return the new connection, if successful
      * @throws SQLException if a connection error occurs or the timeout is reached
      */
-    public Connection getResult(long timeout) throws SQLException {
+    Connection getResult(long timeout) throws SQLException {
       long expiry = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) + timeout;
       try (ResourceLock ignore = lock.obtain()) {
         while (true) {
@@ -719,7 +721,7 @@ public class Driver implements java.sql.Driver {
       try {
         return (long) (Float.parseFloat(timeout) * 1000);
       } catch (NumberFormatException e) {
-        LOGGER.log(Level.WARNING, "Couldn't parse loginTimeout value: {0}", timeout);
+        LOGGER.log(Level.WARNING, "Couldn''t parse loginTimeout value: {0}", timeout);
       }
     }
     return (long) DriverManager.getLoginTimeout() * 1000;

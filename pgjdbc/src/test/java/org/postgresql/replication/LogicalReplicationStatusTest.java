@@ -10,10 +10,11 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.IsEqual.equalTo;
 
 import org.postgresql.PGConnection;
+import org.postgresql.PGProperty;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
 import org.postgresql.test.TestUtil;
-import org.postgresql.test.annotations.DisabledIfServerVersionBelow;
+import org.postgresql.test.annotations.EnabledForServerVersionRange;
 import org.postgresql.test.annotations.tags.Replication;
 
 import org.junit.jupiter.api.AfterEach;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -30,7 +32,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @Replication
-@DisabledIfServerVersionBelow("9.4")
+@EnabledForServerVersionRange(gte = "9.4")
 class LogicalReplicationStatusTest {
   private static final String SLOT_NAME = "pgjdbc_logical_replication_slot";
 
@@ -42,7 +44,9 @@ class LogicalReplicationStatusTest {
   void setUp() throws Exception {
     //statistic available only for privileged user
     sqlConnection = TestUtil.openPrivilegedDB();
-    secondSqlConnection = TestUtil.openPrivilegedDB("test_2");
+    secondSqlConnection = TestUtil.openPrivilegedDB(props -> {
+      TestUtil.setTestUrlProperty(props, PGProperty.PG_DBNAME, "test_2");
+    });
     //DriverManager.setLogWriter(new PrintWriter(System.out));
     replicationConnection = TestUtil.openReplicationConnection();
     TestUtil.createTable(sqlConnection, "test_logic_table",
@@ -86,7 +90,7 @@ class LogicalReplicationStatusTest {
     LogSequenceNumber lastReceivedLSN = stream.getLastReceiveLSN();
     stream.forceUpdateStatus();
 
-    LogSequenceNumber sentByServer = getSentLocationOnView();
+    LogSequenceNumber sentByServer = getLSNFromView(sentColumnName(), lastReceivedLSN);
 
     assertThat("When changes absent on server last receive by stream LSN "
             + "should be equal to last sent by server LSN",
@@ -98,7 +102,7 @@ class LogicalReplicationStatusTest {
    * Test fail on PG version 9.4.5 because postgresql have bug.
    */
   @Test
-  @DisabledIfServerVersionBelow("9.4.8")
+  @EnabledForServerVersionRange(gte = "9.4.8")
   void receivedLSNDependentOnProcessMessage() throws Exception {
     PGConnection pgConnection = (PGConnection) replicationConnection;
 
@@ -150,7 +154,7 @@ class LogicalReplicationStatusTest {
     assertThat(
         "Replication stream by execute forceUpdateStatus should send to view actual received position "
             + "that allow monitoring lag",
-        lastReceivedLSN, equalTo(getWriteLocationOnView())
+        lastReceivedLSN, equalTo(getLSNFromView(writeColumnName(), lastReceivedLSN))
     );
   }
 
@@ -172,10 +176,11 @@ class LogicalReplicationStatusTest {
             .start();
 
     receiveMessageWithoutBlock(stream, 2);
+    LogSequenceNumber lastReceivedLSN = stream.getLastReceiveLSN();
     stream.forceUpdateStatus();
 
-    LogSequenceNumber writeLocation = getWriteLocationOnView();
-    LogSequenceNumber sentLocation = getSentLocationOnView();
+    LogSequenceNumber writeLocation = getLSNFromView(writeColumnName(), lastReceivedLSN);
+    LogSequenceNumber sentLocation = getLSNFromView(sentColumnName());
 
     assertThat(
         "In view pg_stat_replication column write_location define which position consume client "
@@ -212,7 +217,7 @@ class LogicalReplicationStatusTest {
 
     stream.forceUpdateStatus();
 
-    LogSequenceNumber result = getFlushLocationOnView();
+    LogSequenceNumber result = getLSNFromView(flushColumnName(), flushLSN);
 
     assertThat("Flush LSN use for define which wal can be recycled and it parameter should be "
             + "specify manually on replication stream, because only client "
@@ -280,7 +285,7 @@ class LogicalReplicationStatusTest {
     receiveMessageWithoutBlock(stream, 2);
     stream.forceUpdateStatus();
 
-    LogSequenceNumber result = getReplayLocationOnView();
+    LogSequenceNumber result = getLSNFromView(replayColumnName(), applyLSN);
 
     assertThat(
         "During receive message from replication stream all feedback parameter "
@@ -294,7 +299,7 @@ class LogicalReplicationStatusTest {
    * Test fail on PG version 9.4.5 because postgresql have bug.
    */
   @Test
-  @DisabledIfServerVersionBelow("9.4.8")
+  @EnabledForServerVersionRange(gte = "9.4.8")
   void applyLocationDoNotDependOnFlushLocation() throws Exception {
     PGConnection pgConnection = (PGConnection) replicationConnection;
 
@@ -312,17 +317,19 @@ class LogicalReplicationStatusTest {
             .start();
 
     receiveMessageWithoutBlock(stream, 1);
-    stream.setAppliedLSN(stream.getLastReceiveLSN());
-    stream.setFlushedLSN(stream.getLastReceiveLSN());
+    LogSequenceNumber appliedLSN = stream.getLastReceiveLSN();
+    stream.setAppliedLSN(appliedLSN);
+    stream.setFlushedLSN(appliedLSN);
 
     receiveMessageWithoutBlock(stream, 1);
-    stream.setFlushedLSN(stream.getLastReceiveLSN());
+    LogSequenceNumber flushedLSN = stream.getLastReceiveLSN();
+    stream.setFlushedLSN(flushedLSN);
 
     receiveMessageWithoutBlock(stream, 1);
     stream.forceUpdateStatus();
 
-    LogSequenceNumber flushed = getFlushLocationOnView();
-    LogSequenceNumber applied = getReplayLocationOnView();
+    LogSequenceNumber flushed = getLSNFromView(flushColumnName(), flushedLSN);
+    LogSequenceNumber applied = getLSNFromView(replayColumnName(), appliedLSN);
 
     assertThat(
         "Last applied LSN and last flushed LSN it two not depends parameters and they can be not equal between",
@@ -394,7 +401,7 @@ class LogicalReplicationStatusTest {
     //get pending message and trigger update status by timeout
     stream.readPending();
 
-    LogSequenceNumber flushLSN = getFlushLocationOnView();
+    LogSequenceNumber flushLSN = getLSNFromView(flushColumnName(), waitLSN);
 
     assertThat("Status can be sent to backend by some time interval, "
             + "by default it parameter equals to 10 second, but in current test we change it on few millisecond "
@@ -403,7 +410,7 @@ class LogicalReplicationStatusTest {
     );
   }
 
-  private void insertPreviousChanges(Connection sqlConnection) throws SQLException {
+  private static void insertPreviousChanges(Connection sqlConnection) throws SQLException {
     try (Statement st = sqlConnection.createStatement()) {
       st.execute("insert into test_logic_table(name) values('previous changes')");
     }
@@ -438,10 +445,15 @@ class LogicalReplicationStatusTest {
     // now insert something into other DB (without replication) to generate WAL
     insertPreviousChanges(secondSqlConnection);
 
-    TimeUnit.SECONDS.sleep(1);
-
-    // read KeepAlive messages - lastServerLSN will have advanced and we can safely confirm it
-    stream.readPending();
+    long start = System.nanoTime();
+    long maxWait = TimeUnit.SECONDS.toNanos(10);
+    while (System.nanoTime() - start < maxWait) {
+      stream.readPending();
+      if (stream.getLastReceiveLSN().compareTo(confirmedClientFlushLSN) > 0) {
+        break;
+      }
+      TimeUnit.MILLISECONDS.sleep(100);
+    }
 
     LogSequenceNumber lastFlushedLSN = stream.getLastFlushedLSN();
     LogSequenceNumber lastReceivedLSN = stream.getLastReceiveLSN();
@@ -457,27 +469,27 @@ class LogicalReplicationStatusTest {
     );
   }
 
-  private LogSequenceNumber getSentLocationOnView() throws Exception {
-    return getLSNFromView((((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
-        ? "sent_lsn" : "sent_location"));
+  private String sentColumnName() throws Exception {
+    return ((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
+        ? "sent_lsn" : "sent_location";
   }
 
-  private LogSequenceNumber getWriteLocationOnView() throws Exception {
-    return getLSNFromView((((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
-        ? "write_lsn" : "write_location"));
+  private String writeColumnName() throws Exception {
+    return ((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
+        ? "write_lsn" : "write_location";
   }
 
-  private LogSequenceNumber getFlushLocationOnView() throws Exception {
-    return getLSNFromView((((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
-        ? "flush_lsn" : "flush_location"));
+  private String flushColumnName() throws Exception {
+    return ((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
+        ? "flush_lsn" : "flush_location";
   }
 
-  private LogSequenceNumber getReplayLocationOnView() throws Exception {
-    return getLSNFromView((((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
-        ? "replay_lsn" : "replay_location"));
+  private String replayColumnName() throws Exception {
+    return ((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
+        ? "replay_lsn" : "replay_location";
   }
 
-  private List<String> receiveMessageWithoutBlock(PGReplicationStream stream, int count)
+  private static List<String> receiveMessageWithoutBlock(PGReplicationStream stream, int count)
       throws Exception {
     List<String> result = new ArrayList<>(3);
     for (int index = 0; index < count; index++) {
@@ -496,7 +508,7 @@ class LogicalReplicationStatusTest {
     return result;
   }
 
-  private String toString(ByteBuffer buffer) {
+  private static String toString(ByteBuffer buffer) {
     int offset = buffer.arrayOffset();
     byte[] source = buffer.array();
     int length = source.length - offset;
@@ -504,32 +516,50 @@ class LogicalReplicationStatusTest {
     return new String(source, offset, length);
   }
 
-  private LogSequenceNumber getLSNFromView(String columnName) throws Exception {
-    int pid = ((PGConnection) replicationConnection).getBackendPID();
+  /**
+   * Reads an LSN column from pg_stat_replication, polling until a non-null value appears.
+   * If {@code expected} is non-null, keeps polling until the column matches that value
+   * (or a timeout expires).  This is necessary because {@code forceUpdateStatus()} only
+   * flushes data to the TCP socket; the server needs a short time to process the standby
+   * status update and reflect it in pg_stat_replication.
+   *
+   * @param expected if non-null, poll until the column equals this value; if null, return
+   *                 the first non-null value seen (or null on timeout)
+   */
+  private LogSequenceNumber getLSNFromView(String columnName,
+      LogSequenceNumber expected) throws Exception {
+    long start = System.nanoTime();
+    long timeout = TimeUnit.SECONDS.toNanos(2);
 
-    int repeatCount = 0;
-    while (true) {
+    LogSequenceNumber last = null;
+    while (System.nanoTime() - start < timeout) {
       try (
-          Statement st = sqlConnection.createStatement();
-          ResultSet rs = st.executeQuery("select * from pg_stat_replication where pid = " + pid)
+          PreparedStatement st = sqlConnection.prepareStatement(
+              "select r.* from pg_stat_replication r"
+                  + " join pg_replication_slots s on r.pid = s.active_pid"
+                  + " where s.slot_name = ?")
       ) {
-        String result = null;
-        if (rs.next()) {
-          result = rs.getString(columnName);
-        }
-
-        if (result == null || result.isEmpty()) {
-          //replication monitoring view updates with some delay, wait some time and try again
-          TimeUnit.MILLISECONDS.sleep(100L);
-          repeatCount++;
-          if (repeatCount == 10) {
-            return null;
+        st.setString(1, SLOT_NAME);
+        try (ResultSet rs = st.executeQuery()) {
+          String result = null;
+          if (rs.next()) {
+            result = rs.getString(columnName);
           }
-        } else {
-          return LogSequenceNumber.valueOf(result);
+          if (result != null && !result.isEmpty()) {
+            last = LogSequenceNumber.valueOf(result);
+            if (expected == null || last.equals(expected)) {
+              return last;
+            }
+          }
         }
       }
+      TimeUnit.MILLISECONDS.sleep(10L);
     }
+    return last;
+  }
+
+  private LogSequenceNumber getLSNFromView(String columnName) throws Exception {
+    return getLSNFromView(columnName, null);
   }
 
   private LogSequenceNumber getCurrentLSN() throws SQLException {

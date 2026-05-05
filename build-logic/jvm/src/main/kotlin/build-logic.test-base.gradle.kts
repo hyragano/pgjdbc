@@ -25,6 +25,9 @@ tasks.configureEach<Test> {
     exclude("**/*Suite*")
     jvmArgs("-Xmx1536m")
     jvmArgs("-Djdk.net.URLClassPath.disableClassPathURLCheck=true")
+    if (buildParameters.testJdkVersion >= 21) {
+        jvmArgs("-XX:+EnableDynamicAgentLoading")
+    }
     props.string("testExtraJvmArgs").trim().takeIf { it.isNotBlank() }?.let {
         jvmArgs(it.split(" ::: "))
     }
@@ -44,9 +47,10 @@ tasks.configureEach<Test> {
             passProperty(e)
         }
     }
-    for (p in listOf("server", "port", "database", "username", "password",
+    for (p in listOf("test.url.PGHOST", "test.url.PGPORT", "test.url.PGDBNAME", "user", "password",
         "privilegedUser", "privilegedPassword",
-        "simpleProtocolOnly", "enable_ssl_tests")) {
+        "simpleProtocolOnly", "enable_ssl_tests",
+        "autosave", "cleanupSavepoints")) {
         passProperty(p)
     }
 }

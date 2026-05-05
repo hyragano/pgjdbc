@@ -17,7 +17,9 @@ import org.postgresql.test.TestUtil;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -31,33 +33,53 @@ class DatabaseMetaDataTest {
 
   private Connection conn;
 
+  @BeforeAll
+  static void createTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.createSchema(conn, "test_schema");
+      TestUtil.createEnumType(conn, "test_schema.test_enum", "'val'");
+      TestUtil.createTable(conn, "test_schema.off_path_table", "var test_schema.test_enum[]");
+      TestUtil.createEnumType(conn, "_test_enum", "'evil'");
+      TestUtil.createEnumType(conn, "test_enum", "'other'");
+      TestUtil.createTable(conn, "on_path_table", "a test_schema.test_enum[], b _test_enum, c test_enum[]");
+      TestUtil.createTable(conn, "decimaltest", "a decimal, b decimal(10, 5)");
+    }
+  }
+
+  @AfterAll
+  static void dropTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.dropTable(conn, "decimaltest");
+      TestUtil.dropTable(conn, "on_path_table");
+      TestUtil.dropType(conn, "test_enum");
+      TestUtil.dropType(conn, "_test_enum");
+      TestUtil.dropSchema(conn, "test_schema");
+    }
+  }
+
   @BeforeEach
   void setUp() throws Exception {
     conn = TestUtil.openDB();
-    TestUtil.createSchema(conn, "test_schema");
-    TestUtil.createEnumType(conn, "test_schema.test_enum", "'val'");
-    TestUtil.createTable(conn, "test_schema.off_path_table", "var test_schema.test_enum[]");
-    TestUtil.createEnumType(conn, "_test_enum", "'evil'");
-    TestUtil.createEnumType(conn, "test_enum", "'other'");
-    TestUtil.createTable(conn, "on_path_table", "a test_schema.test_enum[], b _test_enum, c test_enum[]");
-    TestUtil.createTable(conn, "decimaltest", "a decimal, b decimal(10, 5)");
   }
 
   @AfterEach
   void tearDown() throws Exception {
-    TestUtil.dropTable(conn, "decimaltest");
-    TestUtil.dropTable(conn, "on_path_table");
-    TestUtil.dropType(conn, "test_enum");
-    TestUtil.dropType(conn, "_test_enum");
-    TestUtil.dropSchema(conn, "test_schema");
     TestUtil.closeDB(conn);
+  }
+
+  @Test
+  void getColumnsForNullScale_whenCatalogArgPercentSign_expectNoResults() throws Exception {
+    DatabaseMetaData dbmd = conn.getMetaData();
+
+    ResultSet rs = dbmd.getColumns("%", "%", "decimaltest", "%");
+    assertFalse(rs.next());
   }
 
   @Test
   void getColumnsForNullScale() throws Exception {
     DatabaseMetaData dbmd = conn.getMetaData();
 
-    ResultSet rs = dbmd.getColumns("%", "%", "decimaltest", "%");
+    ResultSet rs = dbmd.getColumns(null, "%", "decimaltest", "%");
     assertTrue(rs.next());
     assertEquals("a", rs.getString("COLUMN_NAME"));
     assertEquals(0, rs.getInt("DECIMAL_DIGITS"));
@@ -72,10 +94,30 @@ class DatabaseMetaDataTest {
   }
 
   @Test
-  void getCorrectSQLTypeForOffPathTypes() throws Exception {
+  void getColumnsForSchema() throws Exception {
+    DatabaseMetaData dbmd = conn.getMetaData();
+    String catalog = conn.getCatalog();
+
+    ResultSet rs = dbmd.getColumns(null, "%", "decimaltest", "%");
+    assertTrue(rs.next());
+    assertEquals(catalog, rs.getString("TABLE_CAT"));
+    assertEquals("a", rs.getString("COLUMN_NAME"));
+    assertEquals(0, rs.getInt("DECIMAL_DIGITS"));
+  }
+
+  @Test
+  void getCorrectSQLTypeForOffPathTypes_whenCatalogArgPercentSign_expectNoResults() throws Exception {
     DatabaseMetaData dbmd = conn.getMetaData();
 
     ResultSet rs = dbmd.getColumns("%", "%", "off_path_table", "%");
+    assertFalse(rs.next());
+  }
+
+  @Test
+  void getCorrectSQLTypeForOffPathTypes() throws Exception {
+    DatabaseMetaData dbmd = conn.getMetaData();
+
+    ResultSet rs = dbmd.getColumns(null, "%", "off_path_table", "%");
     assertTrue(rs.next());
     assertEquals("var", rs.getString("COLUMN_NAME"));
     assertEquals("\"test_schema\".\"_test_enum\"", rs.getString("TYPE_NAME"), "Detects correct off-path type name");
@@ -85,10 +127,19 @@ class DatabaseMetaDataTest {
   }
 
   @Test
-  void getCorrectSQLTypeForShadowedTypes() throws Exception {
+  void getCorrectSQLTypeForShadowedTypes_whenCatalogArgPercentSign_expectNoResults() throws Exception {
     DatabaseMetaData dbmd = conn.getMetaData();
 
     ResultSet rs = dbmd.getColumns("%", "%", "on_path_table", "%");
+
+    assertFalse(rs.next());
+  }
+
+  @Test
+  void getCorrectSQLTypeForShadowedTypes() throws Exception {
+    DatabaseMetaData dbmd = conn.getMetaData();
+
+    ResultSet rs = dbmd.getColumns(null, "%", "on_path_table", "%");
 
     assertTrue(rs.next());
     assertEquals("a", rs.getString("COLUMN_NAME"));
@@ -163,5 +214,13 @@ class DatabaseMetaDataTest {
       TypeInfo ti = conn.unwrap(PgConnection.class).getTypeInfo();
       ti.longOidToInt(1L << 32);
     });
+  }
+
+  @Test
+  void getSchemasWithInvalidCatalog() throws SQLException {
+    DatabaseMetaData dbmd = conn.getMetaData();
+    try ( ResultSet rs = dbmd.getSchemas("nonsenseschema", null)) {
+      assertFalse(rs.next());
+    }
   }
 }

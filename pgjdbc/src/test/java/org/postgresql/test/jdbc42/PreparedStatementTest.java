@@ -5,14 +5,19 @@
 
 package org.postgresql.test.jdbc42;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import org.postgresql.PGProperty;
 import org.postgresql.test.TestUtil;
 import org.postgresql.test.jdbc2.BaseTest4;
 
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -25,20 +30,28 @@ public class PreparedStatementTest extends BaseTest4 {
     PGProperty.PREFER_QUERY_MODE.set(props, "simple");
   }
 
-  @Override
-  public void setUp() throws Exception {
-    super.setUp();
-    TestUtil.createTable(con, "timestamptztable", "tstz timestamptz");
-    TestUtil.createTable(con, "timetztable", "ttz timetz");
-    TestUtil.createTable(con, "timetable", "id serial, tt time");
+  @BeforeAll
+  static void createTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.createTable(conn, "timestamptztable", "tstz timestamptz");
+      TestUtil.createTable(conn, "timetztable", "ttz timetz");
+      TestUtil.createTable(conn, "timetable", "id serial, tt time");
+    }
+  }
+
+  @AfterAll
+  static void dropTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.dropTable(conn, "timestamptztable");
+      TestUtil.dropTable(conn, "timetztable");
+      TestUtil.dropTable(conn, "timetable");
+    }
   }
 
   @Override
-  public void tearDown() throws SQLException {
-    TestUtil.dropTable(con, "timestamptztable");
-    TestUtil.dropTable(con, "timetztable");
-    TestUtil.dropTable(con, "timetable");
-    super.tearDown();
+  public void setUp() throws Exception {
+    super.setUp();
+    TestUtil.execute(con, "TRUNCATE timestamptztable, timetztable, timetable");
   }
 
   @Test
@@ -51,7 +64,7 @@ public class PreparedStatementTest extends BaseTest4 {
     BigDecimal d = rs.getBigDecimal(1);
     pstmt.close();
 
-    Assert.assertEquals(new BigDecimal("3.2"), d);
+    assertEquals(new BigDecimal("3.2"), d);
   }
 
   @Test
@@ -107,12 +120,12 @@ public class PreparedStatementTest extends BaseTest4 {
     pstmt.executeUpdate();
 
     ResultSet rs = con.createStatement().executeQuery("select tt from timetable order by id asc");
-    Assert.assertTrue(rs.next());
+    assertTrue(rs.next());
     LocalTime localTime = (LocalTime) rs.getObject(1, LocalTime.class);
-    Assert.assertEquals(LocalTime.MAX, localTime);
+    assertEquals(LocalTime.MAX, localTime);
 
-    Assert.assertTrue(rs.next());
+    assertTrue(rs.next());
     localTime = (LocalTime) rs.getObject(1, LocalTime.class);
-    Assert.assertEquals(LocalTime.MIN, localTime);
+    assertEquals(LocalTime.MIN, localTime);
   }
 }

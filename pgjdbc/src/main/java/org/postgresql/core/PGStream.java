@@ -52,9 +52,20 @@ public class PGStream implements Closeable, Flushable {
   private Socket connection;
   private VisibleBufferedInputStream pgInput;
   private PgBufferedOutputStream pgOutput;
+  private @Nullable ProtocolVersion protocolVersion;
+
+  private boolean finishedAuthenticationRequests = false;
 
   public boolean isGssEncrypted() {
     return gssEncrypted;
+  }
+
+  public boolean isFinishedAuthenticationRequests() {
+    return finishedAuthenticationRequests;
+  }
+
+  public void setFinishedAuthenticationRequests() {
+    this.finishedAuthenticationRequests = true;
   }
 
   boolean gssEncrypted;
@@ -803,6 +814,14 @@ public class PGStream implements Closeable, Flushable {
    */
   public void clearResultBufferCount() {
     resultBufferByteCount = 0;
+  }
+
+  public @Nullable ProtocolVersion getProtocolVersion() {
+    return protocolVersion;
+  }
+
+  public void setProtocolVersion(ProtocolVersion protocolVersion) {
+    this.protocolVersion = protocolVersion;
   }
 
   /**

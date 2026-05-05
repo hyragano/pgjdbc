@@ -19,6 +19,7 @@ import org.postgresql.core.QueryExecutor;
 import org.postgresql.core.ResultCursor;
 import org.postgresql.core.ResultHandlerBase;
 import org.postgresql.core.SqlCommand;
+import org.postgresql.core.TransactionState;
 import org.postgresql.core.Tuple;
 import org.postgresql.util.GT;
 import org.postgresql.util.PSQLException;
@@ -26,6 +27,7 @@ import org.postgresql.util.PSQLState;
 
 import org.checkerframework.checker.index.qual.NonNegative;
 import org.checkerframework.checker.lock.qual.GuardedBy;
+import org.checkerframework.checker.lock.qual.Holding;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 
@@ -71,6 +73,7 @@ public class PgStatement implements Statement, BaseStatement {
    * cancelTask was created. Note: the field must be set/get/compareAndSet via
    * {@link #CANCEL_TIMER_UPDATER} as per {@link AtomicReferenceFieldUpdater} javadoc.
    */
+  @SuppressWarnings("unused")
   private volatile @Nullable TimerTask cancelTimerTask;
 
   @SuppressWarnings("RedundantCast")
@@ -174,6 +177,7 @@ public class PgStatement implements Statement, BaseStatement {
     }
     concurrency = rsConcurrency;
     setFetchSize(c.getDefaultFetchSize());
+    setQueryTimeout(c.getQueryTimeout());
     setPrepareThreshold(c.getPrepareThreshold());
     setAdaptiveFetch(c.getAdaptiveFetch());
     // validation check for allowed values of resultset holdability
@@ -271,17 +275,16 @@ public class PgStatement implements Statement, BaseStatement {
     }
   }
 
+  @Holding("lock")
   protected ResultSet getSingleResultSet() throws SQLException {
-    try (ResourceLock ignore = lock.obtain()) {
-      checkClosed();
-      ResultWrapper result = castNonNull(this.result);
-      if (result.getNext() != null) {
-        throw new PSQLException(GT.tr("Multiple ResultSets were returned by the query."),
-            PSQLState.TOO_MANY_RESULTS);
-      }
-
-      return castNonNull(result.getResultSet(), "result.getResultSet()");
+    checkClosed();
+    ResultWrapper result = castNonNull(this.result);
+    if (result.getNext() != null) {
+      throw new PSQLException(GT.tr("Multiple ResultSets were returned by the query."),
+          PSQLState.TOO_MANY_RESULTS);
     }
+
+    return castNonNull(result.getResultSet(), "result.getResultSet()");
   }
 
   @Override
@@ -445,13 +448,21 @@ public class PgStatement implements Statement, BaseStatement {
     }
   }
 
+  @Holding("lock")
   private void executeInternal(CachedQuery cachedQuery,
       @Nullable ParameterList queryParameters, int flags)
       throws SQLException {
     closeForNextExecution();
 
     // Enable cursor-based resultset if possible.
-    if (fetchSize > 0 && !wantsScrollableResultSet() && !connection.getAutoCommit()
+    // A server-side cursor requires an active transaction block. Without one,
+    // PostgreSQL auto-commits each statement, and the cursor is destroyed before
+    // the client can fetch subsequent batches.
+    // This is satisfied either by autoCommit=false (sendQueryPreamble will issue BEGIN)
+    // or by the server already being in a transaction (e.g. user issued START TRANSACTION / BEGIN).
+    if (fetchSize > 0 && !wantsScrollableResultSet()
+        && (!connection.getAutoCommit()
+            || connection.getQueryExecutor().getTransactionState() == TransactionState.OPEN)
         && !wantsHoldableResultSet()) {
       flags |= QueryExecutor.QUERY_FORWARD_CURSOR;
     }
@@ -507,16 +518,22 @@ public class PgStatement implements Statement, BaseStatement {
       StatementResultHandler handler2 = new StatementResultHandler();
       connection.getQueryExecutor().execute(queryToExecute, queryParameters, handler2, 0, 0,
           flags2);
+      // We should not create temporary ResultSet when processing "describe row" command;
+      // however, it is the way PgPreparedStatement#getMetaData() works now
       ResultWrapper result2 = handler2.getResults();
       if (result2 != null) {
+        // Note: if the user requested "statement.closeOnCompletion()" then we should not
+        // let the driver's internal resultset to close the user statement
+        // At best we should stop creating the intermediate ResultSet objects
+        boolean prevCloseOnCompletion = closeOnCompletion;
+        closeOnCompletion = false;
         castNonNull(result2.getResultSet(), "result2.getResultSet()").close();
+        closeOnCompletion = prevCloseOnCompletion;
       }
     }
 
     StatementResultHandler handler = new StatementResultHandler();
-    try (ResourceLock ignore = lock.obtain()) {
-      result = null;
-    }
+    result = null;
     try {
       startTimer();
       connection.getQueryExecutor().execute(queryToExecute, queryParameters, handler, maxrows,
@@ -524,19 +541,17 @@ public class PgStatement implements Statement, BaseStatement {
     } finally {
       killTimerTask();
     }
-    try (ResourceLock ignore = lock.obtain()) {
-      checkClosed();
+    checkClosed();
 
-      ResultWrapper currentResult = handler.getResults();
-      result = firstUnclosedResult = currentResult;
+    ResultWrapper currentResult = handler.getResults();
+    result = firstUnclosedResult = currentResult;
 
-      if (wantsGeneratedKeysOnce || wantsGeneratedKeysAlways) {
-        generatedKeys = currentResult;
-        result = castNonNull(currentResult, "handler.getResults()").getNext();
+    if (wantsGeneratedKeysOnce || wantsGeneratedKeysAlways) {
+      generatedKeys = currentResult;
+      result = castNonNull(currentResult, "handler.getResults()").getNext();
 
-        if (wantsGeneratedKeysOnce) {
-          wantsGeneratedKeysOnce = false;
-        }
+      if (wantsGeneratedKeysOnce) {
+        wantsGeneratedKeysOnce = false;
       }
     }
   }
@@ -837,10 +852,6 @@ public class PgStatement implements Statement, BaseStatement {
 
     int flags;
 
-    // Force a Describe before any execution? We need to do this if we're going
-    // to send anything dependent on the Describe results, e.g. binary parameters.
-    boolean preDescribe = false;
-
     if (wantsGeneratedKeysAlways) {
       /*
        * This batch will return generated keys, tell the executor to expect result rows. We also
@@ -1014,7 +1025,8 @@ public class PgStatement implements Statement, BaseStatement {
         return;
       }
       cancel();
-    } catch (SQLException e) {
+    } catch (SQLException ignored) {
+      // We can't do much if the cancel fails
     }
   }
 
@@ -1124,8 +1136,11 @@ public class PgStatement implements Statement, BaseStatement {
     if (autoGeneratedKeys == Statement.NO_GENERATED_KEYS) {
       return executeLargeUpdate(sql);
     }
-
-    return executeLargeUpdate(sql, (String[]) null);
+    if (autoGeneratedKeys == Statement.RETURN_GENERATED_KEYS) {
+      return executeLargeUpdate(sql, (String[]) null);
+    }
+    throw new PSQLException(GT.tr("Invalid value for autoGeneratedKeys {0}", autoGeneratedKeys),
+        PSQLState.INVALID_PARAMETER_VALUE);
   }
 
   @Override
@@ -1262,8 +1277,11 @@ public class PgStatement implements Statement, BaseStatement {
     if (autoGeneratedKeys == Statement.NO_GENERATED_KEYS) {
       return executeUpdate(sql);
     }
-
-    return executeUpdate(sql, (String[]) null);
+    if (autoGeneratedKeys == Statement.RETURN_GENERATED_KEYS) {
+      return executeUpdate(sql, (String[]) null);
+    }
+    throw new PSQLException(GT.tr("Invalid value for autoGeneratedKeys {0}", autoGeneratedKeys),
+        PSQLState.INVALID_PARAMETER_VALUE);
   }
 
   @Override
@@ -1296,7 +1314,11 @@ public class PgStatement implements Statement, BaseStatement {
     if (autoGeneratedKeys == Statement.NO_GENERATED_KEYS) {
       return execute(sql);
     }
-    return execute(sql, (String[]) null);
+    if (autoGeneratedKeys == Statement.RETURN_GENERATED_KEYS) {
+      return execute(sql, (String[]) null);
+    }
+    throw new PSQLException(GT.tr("Invalid value for autoGeneratedKeys {0}", autoGeneratedKeys),
+        PSQLState.INVALID_PARAMETER_VALUE);
   }
 
   @Override

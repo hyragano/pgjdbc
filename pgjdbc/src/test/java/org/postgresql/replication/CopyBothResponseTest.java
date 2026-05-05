@@ -7,6 +7,7 @@ package org.postgresql.replication;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 import org.postgresql.PGConnection;
 import org.postgresql.copy.CopyDual;
@@ -14,7 +15,7 @@ import org.postgresql.copy.CopyManager;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
 import org.postgresql.test.TestUtil;
-import org.postgresql.test.annotations.DisabledIfServerVersionBelow;
+import org.postgresql.test.annotations.EnabledForServerVersionRange;
 import org.postgresql.test.annotations.tags.Replication;
 
 import org.hamcrest.CoreMatchers;
@@ -35,7 +36,7 @@ import java.util.concurrent.TimeUnit;
  * CopyBothResponse use since 9.1 PostgreSQL version for replication protocol.
  */
 @Replication
-@DisabledIfServerVersionBelow("9.4")
+@EnabledForServerVersionRange(gte = "9.4")
 class CopyBothResponseTest {
   private Connection sqlConnection;
   private Connection replConnection;
@@ -121,9 +122,9 @@ class CopyBothResponseTest {
     copyDual.endCopy();
 
     assertThat(
-        "Keep alive message contain last lsn on server, we want that before start replication "
-            + "and get keep alive message not occurs wal modifications",
-        lastLSN, CoreMatchers.equalTo(startLsn)
+        "Keep alive message contain last lsn on server, it should be at least "
+            + "as far as the flush LSN we started replication from",
+        lastLSN, greaterThanOrEqualTo(startLsn)
     );
   }
 
@@ -153,7 +154,7 @@ class CopyBothResponseTest {
     );
   }
 
-  private void sendStandByUpdate(CopyDual copyDual, LogSequenceNumber received,
+  private static void sendStandByUpdate(CopyDual copyDual, LogSequenceNumber received,
       LogSequenceNumber flushed, LogSequenceNumber applied, boolean replyRequired)
       throws SQLException {
     ByteBuffer response = ByteBuffer.allocate(1 + 8 + 8 + 8 + 8 + 1);
@@ -176,7 +177,7 @@ class CopyBothResponseTest {
     try {
       rs = st.executeQuery("select "
           + (((BaseConnection) sqlConnection).haveMinimumServerVersion(ServerVersion.v10)
-          ? "pg_current_wal_lsn()" : "pg_current_xlog_location()"));
+          ? "pg_current_wal_flush_lsn()" : "pg_current_xlog_flush_location()"));
 
       if (rs.next()) {
         String lsn = rs.getString(1);

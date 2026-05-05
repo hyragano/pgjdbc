@@ -48,7 +48,7 @@ class TimeTest {
     TestUtil.closeDB(con);
   }
 
-  private long extractMillis(long time) {
+  private static long extractMillis(long time) {
     return time >= 0 ? (time % 1000) : (time % 1000 + 1000);
   }
 
@@ -57,6 +57,7 @@ class TimeTest {
    * Test use of calendar
    */
   @Test
+  @SuppressWarnings("deprecation")
   void getTimeZone() throws Exception {
     final Time midnight = new Time(0, 0, 0);
     Statement stmt = con.createStatement();
@@ -197,6 +198,7 @@ class TimeTest {
   /*
    * Helper for the TimeTests. It tests what should be in the db
    */
+  @SuppressWarnings("deprecation")
   private void timeTest() throws SQLException {
     Statement st = con.createStatement();
     ResultSet rs;
@@ -271,7 +273,7 @@ class TimeTest {
     rs.close();
   }
 
-  private Time makeTime(int h, int m, int s) {
+  private static Time makeTime(int h, int m, int s) {
     return Time.valueOf(TestUtil.fix(h, 2) + ":" + TestUtil.fix(m, 2) + ":" + TestUtil.fix(s, 2));
   }
 }

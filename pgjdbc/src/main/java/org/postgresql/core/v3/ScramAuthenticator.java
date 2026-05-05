@@ -5,7 +5,9 @@
 
 package org.postgresql.core.v3;
 
+import org.postgresql.PGProperty;
 import org.postgresql.core.PGStream;
+import org.postgresql.core.PgMessageType;
 import org.postgresql.util.GT;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
@@ -13,6 +15,7 @@ import org.postgresql.util.PSQLState;
 import com.ongres.scram.client.ScramClient;
 import com.ongres.scram.common.ClientFinalMessage;
 import com.ongres.scram.common.ClientFirstMessage;
+import com.ongres.scram.common.ServerFirstMessage;
 import com.ongres.scram.common.StringPreparation;
 import com.ongres.scram.common.exception.ScramException;
 import com.ongres.scram.common.util.TlsServerEndpoint;
@@ -25,7 +28,6 @@ import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Properties;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -38,15 +40,17 @@ final class ScramAuthenticator {
 
   private final PGStream pgStream;
   private final ScramClient scramClient;
+  private final int maxIterations;
 
-  ScramAuthenticator(char[] password, PGStream pgStream, Properties info) throws PSQLException {
+  ScramAuthenticator(char[] password, PGStream pgStream, ChannelBinding channelBinding,
+      int maxIterations) throws PSQLException {
     this.pgStream = pgStream;
-    this.scramClient = initializeScramClient(password, pgStream, info);
+    this.maxIterations = maxIterations;
+    this.scramClient = initializeScramClient(password, pgStream, channelBinding);
   }
 
-  private static ScramClient initializeScramClient(char[] password, PGStream stream, Properties info) throws PSQLException {
+  private static ScramClient initializeScramClient(char[] password, PGStream stream, ChannelBinding channelBinding) throws PSQLException {
     try {
-      final ChannelBindingOption channelBinding = ChannelBindingOption.of(info);
       LOGGER.log(Level.FINEST, "channelBinding( {0} )", channelBinding);
       final byte[] cbindData = getChannelBindingData(stream, channelBinding);
       final List<String> advertisedMechanisms = advertisedMechanisms(stream, channelBinding);
@@ -68,7 +72,7 @@ final class ScramAuthenticator {
     }
   }
 
-  private static List<String> advertisedMechanisms(PGStream stream, ChannelBindingOption channelBinding)
+  private static List<String> advertisedMechanisms(PGStream stream, ChannelBinding channelBinding)
       throws PSQLException, IOException {
     List<String> mechanisms = new ArrayList<>();
     do {
@@ -82,7 +86,7 @@ final class ScramAuthenticator {
           PSQLState.CONNECTION_REJECTED);
     }
     LOGGER.log(Level.FINEST, " <=BE AuthenticationSASL( {0} )", mechanisms);
-    if (channelBinding == ChannelBindingOption.REQUIRE
+    if (channelBinding == ChannelBinding.REQUIRE
         && !mechanisms.stream().anyMatch(m -> m.endsWith("-PLUS"))) {
       throw new PSQLException(
           GT.tr("Channel Binding is required, but server did not offer an "
@@ -92,9 +96,9 @@ final class ScramAuthenticator {
     return mechanisms;
   }
 
-  private static byte[] getChannelBindingData(PGStream stream, ChannelBindingOption channelBinding)
+  private static byte[] getChannelBindingData(PGStream stream, ChannelBinding channelBinding)
       throws PSQLException {
-    if (channelBinding == ChannelBindingOption.DISABLE) {
+    if (channelBinding == ChannelBinding.DISABLE) {
       return new byte[0];
     }
 
@@ -112,14 +116,14 @@ final class ScramAuthenticator {
         }
       } catch (CertificateEncodingException | SSLPeerUnverifiedException e) {
         LOGGER.log(Level.FINEST, "Error extracting channel binding data", e);
-        if (channelBinding == ChannelBindingOption.REQUIRE) {
+        if (channelBinding == ChannelBinding.REQUIRE) {
           throw new PSQLException(
               GT.tr("Channel Binding is required, but could not extract "
                   + "channel binding data from SSL session"),
               PSQLState.CONNECTION_REJECTED);
         }
       }
-    } else if (channelBinding == ChannelBindingOption.REQUIRE) {
+    } else if (channelBinding == ChannelBinding.REQUIRE) {
       throw new PSQLException(
           GT.tr("Channel Binding is required, but SSL is not in use"),
           PSQLState.CONNECTION_REJECTED);
@@ -147,13 +151,23 @@ final class ScramAuthenticator {
   void handleAuthenticationSASLContinue(int length) throws IOException, PSQLException {
     String receivedServerFirstMessage = pgStream.receiveString(length);
     LOGGER.log(Level.FINEST, " <=BE AuthenticationSASLContinue( {0} )", receivedServerFirstMessage);
+    ServerFirstMessage serverFirstMessage;
     try {
-      scramClient.serverFirstMessage(receivedServerFirstMessage);
+      serverFirstMessage = scramClient.serverFirstMessage(receivedServerFirstMessage);
     } catch (ScramException | IllegalStateException | IllegalArgumentException e) {
       throw new PSQLException(
           GT.tr("SCRAM authentication failed: {0}", e.getMessage()),
           PSQLState.CONNECTION_REJECTED,
           e);
+    }
+    int iterations = serverFirstMessage.getIterationCount();
+    if (maxIterations > 0 && iterations > maxIterations) {
+      throw new PSQLException(
+          GT.tr("Server requested {0} SCRAM PBKDF2 iterations, which exceeds the "
+              + "client-side limit of {1}. If you trust this server, raise the "
+              + "{2} connection property.",
+              iterations, maxIterations, PGProperty.SCRAM_MAX_ITERATIONS.getName()),
+          PSQLState.CONNECTION_REJECTED);
     }
 
     ClientFinalMessage clientFinalMessage = scramClient.clientFinalMessage();
@@ -185,7 +199,7 @@ final class ScramAuthenticator {
 
   private void sendAuthenticationMessage(int bodyLength, BodySender bodySender)
       throws IOException {
-    pgStream.sendChar('p');
+    pgStream.sendChar(PgMessageType.SASL_INITIAL_RESPONSE);
     pgStream.sendInteger4(Integer.BYTES + bodyLength);
     bodySender.sendBody(pgStream);
     pgStream.flush();

@@ -5,17 +5,18 @@
 
 package org.postgresql.test.jdbc2;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.postgresql.test.TestUtil;
 
-import org.junit.BeforeClass;
-import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedClass;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.sql.CallableStatement;
 import java.sql.Connection;
@@ -34,7 +35,8 @@ import java.util.Arrays;
  *
  * @author Nic Ferrier (nferrier@tapsellferrier.co.uk)
  */
-@RunWith(Parameterized.class)
+@ParameterizedClass
+@MethodSource("data")
 public class RefCursorTest extends BaseTest4 {
 
   private final int cursorType;
@@ -43,7 +45,6 @@ public class RefCursorTest extends BaseTest4 {
     this.cursorType = cursorType;
   }
 
-  @Parameterized.Parameters(name = "typeName = {0}, cursorType = {1}")
   public static Iterable<Object[]> data() {
     return Arrays.asList(new Object[][]{
         {"OTHER", Types.OTHER},
@@ -51,10 +52,28 @@ public class RefCursorTest extends BaseTest4 {
     });
   }
 
-  @BeforeClass
+  @BeforeAll
   public static void beforeClass() throws Exception {
     try (Connection con = TestUtil.openDB()) {
       assumeCallableStatementsSupported(con);
+      TestUtil.createTable(con, "testrs", "id integer primary key");
+      Statement stmt = con.createStatement();
+      stmt.execute("CREATE OR REPLACE FUNCTION testspg__getRefcursor () RETURNS refcursor AS '"
+          + "declare v_resset refcursor; begin open v_resset for select id from testrs order by id; "
+          + "return v_resset; end;' LANGUAGE plpgsql;");
+      stmt.execute("CREATE OR REPLACE FUNCTION testspg__getEmptyRefcursor () RETURNS refcursor AS '"
+          + "declare v_resset refcursor; begin open v_resset for select id from testrs where id < 1 order by id; "
+          + "return v_resset; end;' LANGUAGE plpgsql;");
+      stmt.close();
+    }
+  }
+
+  @AfterAll
+  public static void afterClass() throws Exception {
+    try (Connection con = TestUtil.openDB()) {
+      TestUtil.dropFunction(con, "testspg__getRefcursor", "");
+      TestUtil.dropFunction(con, "testspg__getEmptyRefcursor", "");
+      TestUtil.dropTable(con, "testrs");
     }
   }
 
@@ -62,35 +81,14 @@ public class RefCursorTest extends BaseTest4 {
   public void setUp() throws Exception {
     // this is the same as the ResultSet setup.
     super.setUp();
-    Statement stmt = con.createStatement();
-
-    TestUtil.createTable(con, "testrs", "id integer primary key");
-
-    stmt.executeUpdate("INSERT INTO testrs VALUES (1)");
-    stmt.executeUpdate("INSERT INTO testrs VALUES (2)");
-    stmt.executeUpdate("INSERT INTO testrs VALUES (3)");
-    stmt.executeUpdate("INSERT INTO testrs VALUES (4)");
-    stmt.executeUpdate("INSERT INTO testrs VALUES (6)");
-    stmt.executeUpdate("INSERT INTO testrs VALUES (9)");
-
-    // Create the functions.
-    stmt.execute("CREATE OR REPLACE FUNCTION testspg__getRefcursor () RETURNS refcursor AS '"
-        + "declare v_resset refcursor; begin open v_resset for select id from testrs order by id; "
-        + "return v_resset; end;' LANGUAGE plpgsql;");
-    stmt.execute("CREATE OR REPLACE FUNCTION testspg__getEmptyRefcursor () RETURNS refcursor AS '"
-        + "declare v_resset refcursor; begin open v_resset for select id from testrs where id < 1 order by id; "
-        + "return v_resset; end;' LANGUAGE plpgsql;");
-    stmt.close();
+    TestUtil.execute(con, "TRUNCATE testrs");
+    TestUtil.execute(con, "INSERT INTO testrs VALUES (1),(2),(3),(4),(6),(9)");
     con.setAutoCommit(false);
   }
 
   @Override
   public void tearDown() throws SQLException {
     con.setAutoCommit(true);
-    Statement stmt = con.createStatement();
-    stmt.execute("drop FUNCTION testspg__getRefcursor ();");
-    stmt.execute("drop FUNCTION testspg__getEmptyRefcursor ();");
-    TestUtil.dropTable(con, "testrs");
     super.tearDown();
   }
 
@@ -132,7 +130,7 @@ public class RefCursorTest extends BaseTest4 {
     call.execute();
 
     ResultSet rs = (ResultSet) call.getObject(1);
-    assertTrue(!rs.next());
+    assertFalse(rs.next());
     rs.close();
 
     call.close();
@@ -163,8 +161,8 @@ public class RefCursorTest extends BaseTest4 {
     call.execute();
     ResultSet rs = (ResultSet) call.getObject(1);
 
-    assertEquals(rs.getType(), ResultSet.TYPE_SCROLL_INSENSITIVE);
-    assertEquals(rs.getConcurrency(), ResultSet.CONCUR_READ_ONLY);
+    assertEquals(ResultSet.TYPE_SCROLL_INSENSITIVE, rs.getType());
+    assertEquals(ResultSet.CONCUR_READ_ONLY, rs.getConcurrency());
 
     assertTrue(rs.last());
     assertEquals(6, rs.getRow());

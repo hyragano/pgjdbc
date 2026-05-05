@@ -107,6 +107,7 @@ public class TypeInfoCache implements TypeInfo {
           Oid.TIMESTAMPTZ_ARRAY},
       {"refcursor", Oid.REF_CURSOR, Types.REF_CURSOR, "java.sql.ResultSet", Oid.REF_CURSOR_ARRAY},
       {"json", Oid.JSON, Types.OTHER, "org.postgresql.util.PGobject", Oid.JSON_ARRAY},
+      {"jsonb", Oid.JSONB, Types.OTHER, "org.postgresql.util.PGobject", Oid.JSONB_ARRAY},
       {"point", Oid.POINT, Types.OTHER, "org.postgresql.geometric.PGpoint", Oid.POINT_ARRAY},
       {"box", Oid.BOX, Types.OTHER, "org.postgresql.geometric.PGBox", Oid.BOX_ARRAY}
   };
@@ -239,7 +240,7 @@ public class TypeInfoCache implements TypeInfo {
     return oidToSQLType.keySet().iterator();
   }
 
-  private String getSQLTypeQuery(boolean typoidParam) {
+  private static String getSQLTypeQuery(boolean typoidParam) {
     // There's no great way of telling what's an array type.
     // People can name their own types starting with _.
     // Other types use typelem that aren't actually arrays, like box.
@@ -267,7 +268,7 @@ public class TypeInfoCache implements TypeInfo {
     return sql.toString();
   }
 
-  private int getSQLTypeFromQueryResult(ResultSet rs) throws SQLException {
+  private static int getSQLTypeFromQueryResult(ResultSet rs) throws SQLException {
     Integer type = null;
     boolean isArray = rs.getBoolean("is_array");
     String typtype = rs.getString("typtype");
@@ -992,6 +993,8 @@ public class TypeInfoCache implements TypeInfo {
             return 13 + 1 + 8 + secondSize;
           case Oid.TIMESTAMPTZ:
             return 13 + 1 + 8 + secondSize + 6;
+          default:
+            throw new IllegalStateException("oid " + oid + " should not appear here");
         }
       case Oid.INTERVAL:
         // SELECT LENGTH('-123456789 years 11 months 33 days 23 hours 10.123456 seconds'::interval);

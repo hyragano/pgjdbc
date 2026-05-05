@@ -8,6 +8,7 @@ package org.postgresql.test.jdbc3;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.PGConnection;
 import org.postgresql.core.ServerVersion;
@@ -15,8 +16,8 @@ import org.postgresql.jdbc.PreferQueryMode;
 import org.postgresql.test.TestUtil;
 import org.postgresql.util.PGobject;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,37 +33,42 @@ class CompositeTest {
   private Connection conn;
 
   @BeforeAll
-  static void beforeClass() throws Exception {
-    Connection conn = TestUtil.openDB();
-    try {
-      Assumptions.assumeTrue(TestUtil.haveMinimumServerVersion(conn, ServerVersion.v8_3), "uuid requires PostgreSQL 8.3+");
-    } finally {
-      conn.close();
+  static void createTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      assumeTrue(TestUtil.haveMinimumServerVersion(conn, ServerVersion.v8_3), "uuid requires PostgreSQL 8.3+");
+      TestUtil.createSchema(conn, "\"Composites\"");
+      TestUtil.createCompositeType(conn, "simplecompositetest", "i int, d decimal, u uuid");
+      TestUtil.createCompositeType(conn, "nestedcompositetest", "t text, s simplecompositetest");
+      TestUtil.createCompositeType(conn, "\"Composites\".\"ComplexCompositeTest\"",
+          "l bigint[], n nestedcompositetest[], s simplecompositetest");
+      TestUtil.createTable(conn, "compositetabletest",
+          "s simplecompositetest, cc \"Composites\".\"ComplexCompositeTest\"[]");
+      TestUtil.createTable(conn, "\"Composites\".\"Table\"",
+          "s simplecompositetest, cc \"Composites\".\"ComplexCompositeTest\"[]");
+    }
+  }
+
+  @AfterAll
+  static void dropTables() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.dropTable(conn, "\"Composites\".\"Table\"");
+      TestUtil.dropTable(conn, "compositetabletest");
+      TestUtil.dropType(conn, "\"Composites\".\"ComplexCompositeTest\"");
+      TestUtil.dropType(conn, "nestedcompositetest");
+      TestUtil.dropType(conn, "simplecompositetest");
+      TestUtil.dropSchema(conn, "\"Composites\"");
     }
   }
 
   @BeforeEach
   void setUp() throws Exception {
     conn = TestUtil.openDB();
-    TestUtil.createSchema(conn, "\"Composites\"");
-    TestUtil.createCompositeType(conn, "simplecompositetest", "i int, d decimal, u uuid");
-    TestUtil.createCompositeType(conn, "nestedcompositetest", "t text, s simplecompositetest");
-    TestUtil.createCompositeType(conn, "\"Composites\".\"ComplexCompositeTest\"",
-        "l bigint[], n nestedcompositetest[], s simplecompositetest");
-    TestUtil.createTable(conn, "compositetabletest",
-        "s simplecompositetest, cc \"Composites\".\"ComplexCompositeTest\"[]");
-    TestUtil.createTable(conn, "\"Composites\".\"Table\"",
-        "s simplecompositetest, cc \"Composites\".\"ComplexCompositeTest\"[]");
+    TestUtil.execute(conn, "TRUNCATE compositetabletest CASCADE");
+    TestUtil.execute(conn, "TRUNCATE \"Composites\".\"Table\" CASCADE");
   }
 
   @AfterEach
   void tearDown() throws SQLException {
-    TestUtil.dropTable(conn, "\"Composites\".\"Table\"");
-    TestUtil.dropTable(conn, "compositetabletest");
-    TestUtil.dropType(conn, "\"Composites\".\"ComplexCompositeTest\"");
-    TestUtil.dropType(conn, "nestedcompositetest");
-    TestUtil.dropType(conn, "simplecompositetest");
-    TestUtil.dropSchema(conn, "\"Composites\"");
     TestUtil.closeDB(conn);
   }
 
@@ -89,7 +95,7 @@ class CompositeTest {
 
   @Test
   void simpleArgumentSelect() throws SQLException {
-    Assumptions.assumeTrue(conn.unwrap(PGConnection.class).getPreferQueryMode() != PreferQueryMode.SIMPLE, "Skip if running in simple query mode");
+    assumeTrue(conn.unwrap(PGConnection.class).getPreferQueryMode() != PreferQueryMode.SIMPLE, "Skip if running in simple query mode");
     PreparedStatement pstmt = conn.prepareStatement("SELECT ?");
     PGobject pgo = new PGobject();
     pgo.setType("simplecompositetest");
@@ -103,7 +109,7 @@ class CompositeTest {
 
   @Test
   void complexArgumentSelect() throws SQLException {
-    Assumptions.assumeTrue(conn.unwrap(PGConnection.class).getPreferQueryMode() != PreferQueryMode.SIMPLE, "Skip if running in simple query mode");
+    assumeTrue(conn.unwrap(PGConnection.class).getPreferQueryMode() != PreferQueryMode.SIMPLE, "Skip if running in simple query mode");
     PreparedStatement pstmt = conn.prepareStatement("SELECT ?");
     PGobject pgo = new PGobject();
     pgo.setType("\"Composites\".\"ComplexCompositeTest\"");

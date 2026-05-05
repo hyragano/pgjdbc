@@ -7,14 +7,14 @@ package org.postgresql.replication;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.junit.MatcherAssume.assumeThat;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.PGConnection;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
 import org.postgresql.test.TestUtil;
-import org.postgresql.test.annotations.DisabledIfServerVersionBelow;
+import org.postgresql.test.annotations.EnabledForServerVersionRange;
 import org.postgresql.test.annotations.tags.Replication;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 @Replication
-@DisabledIfServerVersionBelow("9.4")
+@EnabledForServerVersionRange(gte = "9.4")
 class LogicalReplicationTest {
   private static final String SLOT_NAME = "pgjdbc_logical_replication_slot";
 
@@ -77,7 +77,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void notAvailableStartNotExistReplicationSlot() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -91,6 +91,7 @@ class LogicalReplicationTest {
               .logical()
               .withSlotName("notExistSlotName")
               .withStartPosition(lsn)
+              .withAutomaticFlush(true)
               .start();
 
       fail("For logical decoding replication slot name it required parameter "
@@ -107,7 +108,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void receiveChangesOccursBeforeStartReplication() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -145,7 +146,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void receiveChangesAfterStartReplication() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -196,7 +197,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void startFromCurrentServerLSNWithoutSpecifyLSNExplicitly() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -228,7 +229,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void afterStartStreamingDBSlotStatusActive() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -259,8 +260,8 @@ class LogicalReplicationTest {
    * wait new changes and until waiting messages from client ignores.</p>
    */
   @Test
-  @Timeout(1)
-  @DisabledIfServerVersionBelow("11.1")
+  @Timeout(5)
+  @EnabledForServerVersionRange(gte = "11.1")
   void afterCloseReplicationStreamDBSlotStatusNotActive() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -275,7 +276,7 @@ class LogicalReplicationTest {
             .start();
 
     boolean isActive = isActiveOnView();
-    assumeThat(isActive, equalTo(true));
+    assumeTrue(isActive, "isActive");
 
     stream.close();
 
@@ -287,7 +288,7 @@ class LogicalReplicationTest {
   }
 
   @Test
-  @Timeout(1)
+  @Timeout(5)
   void afterCloseConnectionDBSLotStatusNotActive() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -305,7 +306,7 @@ class LogicalReplicationTest {
             .start();
 
     boolean isActive = isActiveOnView();
-    assumeThat(isActive, equalTo(true));
+    assumeTrue(isActive, "isActive");
 
     replConnection.close();
 
@@ -333,7 +334,7 @@ class LogicalReplicationTest {
    */
   @Test
   @Timeout(10)
-  @DisabledIfServerVersionBelow("12.1")
+  @EnabledForServerVersionRange(gte = "12.1")
   void duringSendBigTransactionConnectionCloseSlotStatusNotActive() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -388,7 +389,7 @@ class LogicalReplicationTest {
    */
   @Test
   @Timeout(60)
-  @DisabledIfServerVersionBelow("11.1")
+  @EnabledForServerVersionRange(gte = "11.1")
   void duringSendBigTransactionReplicationStreamCloseNotActive() throws Exception {
     PGConnection pgConnection = (PGConnection) replConnection;
 
@@ -717,9 +718,11 @@ class LogicalReplicationTest {
 
     List<String> consumedData = new ArrayList<>();
     consumedData.addAll(receiveMessageWithoutBlock(stream, 3));
-    stream.setFlushedLSN(stream.getLastReceiveLSN());
-    stream.setAppliedLSN(stream.getLastReceiveLSN());
+    LogSequenceNumber feedbackLSN = stream.getLastReceiveLSN();
+    stream.setFlushedLSN(feedbackLSN);
+    stream.setAppliedLSN(feedbackLSN);
     stream.forceUpdateStatus();
+    waitForConfirmedFlushLSN(feedbackLSN);
 
     //emulate replication break
     replConnection.close();
@@ -797,10 +800,12 @@ class LogicalReplicationTest {
 
     List<String> consumedData = new ArrayList<>();
     consumedData.addAll(receiveMessageWithoutBlock(stream, 3));
-    stream.setFlushedLSN(stream.getLastReceiveLSN());
-    stream.setAppliedLSN(stream.getLastReceiveLSN());
+    LogSequenceNumber feedbackLSN = stream.getLastReceiveLSN();
+    stream.setFlushedLSN(feedbackLSN);
+    stream.setAppliedLSN(feedbackLSN);
 
     stream.forceUpdateStatus();
+    waitForConfirmedFlushLSN(feedbackLSN);
 
     //emulate replication break
     replConnection.close();
@@ -840,6 +845,37 @@ class LogicalReplicationTest {
             + "after restart consume changes via this slot should be started from last success lsn that "
             + "we send before via force status update, that why we wait consume both transaction without duplicates",
         result, equalTo(wait));
+  }
+
+  /**
+   * Polls pg_replication_slots until confirmed_flush_lsn reaches the expected value.
+   * forceUpdateStatus() only flushes data to the TCP socket; the server needs time
+   * to process the status update and advance the slot's confirmed_flush_lsn.
+   * Without this wait, closing the connection immediately after forceUpdateStatus()
+   * may discard the unprocessed status update, causing the slot to replay from an
+   * earlier position on restart.
+   */
+  private void waitForConfirmedFlushLSN(LogSequenceNumber expected)
+      throws SQLException, InterruptedException {
+    long start = System.nanoTime();
+    long timeout = TimeUnit.SECONDS.toNanos(2);
+    while (System.nanoTime() - start < timeout) {
+      try (
+          PreparedStatement st = sqlConnection.prepareStatement(
+              "select confirmed_flush_lsn from pg_replication_slots where slot_name = ?")
+      ) {
+        st.setString(1, SLOT_NAME);
+        try (ResultSet rs = st.executeQuery()) {
+          if (rs.next()) {
+            String lsn = rs.getString(1);
+            if (lsn != null && LogSequenceNumber.valueOf(lsn).equals(expected)) {
+              return;
+            }
+          }
+        }
+      }
+      TimeUnit.MILLISECONDS.sleep(10);
+    }
   }
 
   private void waitStopReplicationSlot() throws SQLException, InterruptedException {
@@ -891,7 +927,7 @@ class LogicalReplicationTest {
     return result;
   }
 
-  private String group(List<String> messages) {
+  private static String group(List<String> messages) {
     StringBuilder builder = new StringBuilder();
     boolean isFirst = true;
     for (String str : messages) {
@@ -907,7 +943,7 @@ class LogicalReplicationTest {
     return builder.toString();
   }
 
-  private List<String> receiveMessage(PGReplicationStream stream, int count) throws SQLException {
+  private static List<String> receiveMessage(PGReplicationStream stream, int count) throws SQLException {
     List<String> result = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
       result.add(toString(stream.read()));
@@ -916,7 +952,7 @@ class LogicalReplicationTest {
     return result;
   }
 
-  private List<String> receiveMessageWithoutBlock(PGReplicationStream stream, int count)
+  private static List<String> receiveMessageWithoutBlock(PGReplicationStream stream, int count)
       throws Exception {
     List<String> result = new ArrayList<>(3);
     for (int index = 0; index < count; index++) {

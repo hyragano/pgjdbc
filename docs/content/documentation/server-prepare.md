@@ -163,9 +163,8 @@ class Listener extends Thread {
                 // receive notifications immediately:
                 // org.postgresql.PGNotification notifications[] = pgconn.getNotifications(10000);
 
-                if (notifications != null) {
-                    for (int i = 0; i < notifications.length; i++)
-                        System.out.println("Got notification: " + notifications[i].getName());
+                for (int i = 0; i < notifications.length; i++) {
+                    System.out.println("Got notification: " + notifications[i].getName());
                 }
 
                 // wait a while before checking again for new
@@ -424,7 +423,7 @@ following might be helpful to debug the case.
 
 1. Client logging. If you add `loggerLevel=TRACE&loggerFile=pgjdbc-trace.log`, you would get trace
 of the messages send between the driver and the backend
-1. You might check `org.postgresql.test.jdbc2.AutoRollbackTestSuite` as it verifies lots of combinations
+1. You might check `org.postgresql.test.jdbc2.AutoRollbackTest` as it verifies lots of combinations
 
 ##### Client Logging
 Logging is now configured using `java.util.logging`. Create a logging.properties file in resources similar to:

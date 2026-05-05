@@ -79,7 +79,7 @@ public enum PGProperty {
    */
   ASSUME_MIN_SERVER_VERSION(
       "assumeMinServerVersion",
-      "9.1",
+      null,
       "Assume the server is at least that version"),
 
   /**
@@ -181,6 +181,17 @@ public enum PGProperty {
       "The timeout value in seconds used for socket connect operations."),
 
   /**
+   * Enable automatic conversion of PostgreSQL boolean values ('t'/'f') to numeric types (1/0).
+   * When enabled, calling numeric getters (getByte, getShort, getInt, getLong, getFloat, getDouble, getBigDecimal) on boolean columns
+   * will convert 't' to 1 and 'f' to 0 instead of throwing a conversion exception.
+   * Default is false to maintain backward compatibility.
+   */
+  CONVERT_BOOLEAN_TO_NUMERIC(
+      "convertBooleanToNumeric",
+      "false",
+      "Enable automatic conversion of PostgreSQL boolean values ('t'/'f') to numeric types (1/0)"),
+
+  /**
    * Specify the schema (or several schema separated by commas) to be set in the search-path. This schema will be used to resolve
    * unqualified object names used in statements over this connection.
    */
@@ -244,7 +255,9 @@ public enum PGProperty {
    * reaches the same connection that is being initialized. All of the startup parameters will be wrapped
    * in a transaction
    * Note this is off by default as pgbouncer in statement mode
+   * @deprecated since we can send the startup parameters as a multistatment transaction
    */
+  @Deprecated
   GROUP_STARTUP_PARAMETERS(
       "groupStartupParameters",
       "false",
@@ -438,6 +451,11 @@ public enum PGProperty {
       false),
 
   /**
+   * Algorithm for the PEM key.
+   */
+  PEM_KEY_ALGORITHM("pemKeyAlgorithm", "RSA", "Algorithm of the PEM key"),
+
+  /**
    * Database name to connect to (may be specified directly in the JDBC URL).
    */
   PG_DBNAME(
@@ -511,10 +529,18 @@ public enum PGProperty {
    */
   PROTOCOL_VERSION(
       "protocolVersion",
-      null,
+      "3",
       "Force use of a particular protocol version when connecting, currently only version 3 is supported.",
       false,
       new String[]{"3"}),
+
+  /**
+   * Parameter for {@link java.sql.Statement#getQueryTimeout()}. A value of {@code 0} means no timeout.
+   */
+  QUERY_TIMEOUT(
+      "queryTimeout",
+      "0",
+      "The timeout value in seconds that the driver will wait for a query to execute."),
 
   /**
    * Quote returning columns.
@@ -584,12 +610,40 @@ public enum PGProperty {
           + "(backend >= 9.4)"),
 
   /**
+   * Comma-separated list of acceptable authentication methods.
+   */
+  REQUIRE_AUTH(
+      "requireAuth",
+      null,
+      "Comma-separated list of acceptable authentication methods. "
+      + "Use '!' prefix to reject methods (e.g., '!password' to reject cleartext). "
+      + "Supported: password, md5, gss, sspi, scram-sha-256, none",
+      false,
+      new String[]{"password", "md5", "gss", "sspi", "scram-sha-256", "none",
+                   "!password", "!md5", "!gss", "!sspi", "!scram-sha-256", "!none"}
+  ),
+
+  /**
    * Configure optimization to enable batch insert re-writing.
    */
   REWRITE_BATCHED_INSERTS(
       "reWriteBatchedInserts",
       "false",
       "Enable optimization to rewrite and collapse compatible INSERT statements that are batched."),
+
+  /**
+   * Maximum number of PBKDF2 iterations the client will accept from the server during SCRAM
+   * authentication. If the server advertises more iterations than this value, authentication
+   * is rejected before the expensive PBKDF2 computation runs. This mitigates a denial-of-service
+   * vector where a malicious or compromised server forces the client to burn CPU on an
+   * attacker-controlled iteration count. Must be a non-negative integer. Defaults to 100000. Raise
+   * only if you know you are connecting to a trusted server that legitimately uses a higher
+   * iteration count. A value of zero disables this check.
+   */
+  SCRAM_MAX_ITERATIONS(
+      "scramMaxIterations",
+      "100000",
+      "Maximum PBKDF2 iteration count accepted from the server during SCRAM authentication. A value of zero disables this check."),
 
   /**
    * Socket write buffer size (SO_SNDBUF). A value of {@code -1}, which is the default, means system
@@ -664,9 +718,7 @@ public enum PGProperty {
 
   /**
    * The String argument to give to the constructor of the SSL Factory.
-   * @deprecated use {@code ..Factory(Properties)} constructor.
    */
-  @Deprecated
   SSL_FACTORY_ARG(
       "sslfactoryarg",
       null,
@@ -727,7 +779,6 @@ public enum PGProperty {
       "sslpassword",
       null,
       "The password for the client's ssl key (ignored if sslpasswordcallback is set)"),
-
 
   /**
    * The classname instantiating {@link javax.security.auth.callback.CallbackHandler} to use.
@@ -852,6 +903,7 @@ public enum PGProperty {
   private final @Nullable String defaultValue;
   private final boolean required;
   private final String description;
+  @SuppressWarnings("ImmutableEnumChecker")
   private final String @Nullable [] choices;
 
   PGProperty(String name, @Nullable String defaultValue, String description) {

@@ -5,6 +5,8 @@
 
 package org.postgresql.test.xa;
 
+import static javax.transaction.xa.XAException.XA_RDONLY;
+import static javax.transaction.xa.XAResource.XA_OK;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -15,9 +17,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import org.postgresql.test.TestUtil;
 import org.postgresql.test.annotations.tags.Xa;
 import org.postgresql.test.jdbc2.optional.BaseDataSourceTest;
+import org.postgresql.util.PSQLException;
 import org.postgresql.xa.PGXADataSource;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,7 +53,7 @@ public class XADataSourceTest {
   private XAResource xaRes;
   private Connection conn;
 
-  public XADataSourceTest() {
+  public XADataSourceTest() throws PSQLException {
     xaDs = new PGXADataSource();
     BaseDataSourceTest.setupDataSource((PGXADataSource) xaDs);
   }
@@ -58,6 +62,18 @@ public class XADataSourceTest {
   static void beforeClass() throws Exception {
     try (Connection con = TestUtil.openDB()) {
       assumeTrue(isPreparedTransactionEnabled(con), "max_prepared_transactions should be non-zero for XA tests");
+      TestUtil.createTable(con, "testxa1", "foo int");
+      TestUtil.createTable(con, "testxa2", "foo int primary key");
+      TestUtil.createTable(con, "testxa3", "foo int references testxa2(foo) deferrable");
+    }
+  }
+
+  @AfterAll
+  static void afterClass() throws Exception {
+    try (Connection con = TestUtil.openDB()) {
+      TestUtil.dropTable(con, "testxa3");
+      TestUtil.dropTable(con, "testxa2");
+      TestUtil.dropTable(con, "testxa1");
     }
   }
 
@@ -73,9 +89,9 @@ public class XADataSourceTest {
     connIsSuper = rs.getBoolean(1); // One col is guaranteed
     st.close();
 
-    TestUtil.createTable(dbConn, "testxa1", "foo int");
-    TestUtil.createTable(dbConn, "testxa2", "foo int primary key");
-    TestUtil.createTable(dbConn, "testxa3", "foo int references testxa2(foo) deferrable");
+    TestUtil.execute(dbConn, "TRUNCATE testxa3 CASCADE");
+    TestUtil.execute(dbConn, "TRUNCATE testxa2 CASCADE");
+    TestUtil.execute(dbConn, "TRUNCATE testxa1 CASCADE");
 
     clearAllPrepared();
 
@@ -102,9 +118,6 @@ public class XADataSourceTest {
     }
 
     clearAllPrepared();
-    TestUtil.dropTable(dbConn, "testxa3");
-    TestUtil.dropTable(dbConn, "testxa2");
-    TestUtil.dropTable(dbConn, "testxa1");
     TestUtil.closeDB(dbConn);
 
   }
@@ -213,7 +226,18 @@ public class XADataSourceTest {
     xaRes.start(xid, XAResource.TMNOFLAGS);
     conn.createStatement().executeQuery("SELECT * FROM testxa1");
     xaRes.end(xid, XAResource.TMSUCCESS);
-    xaRes.prepare(xid);
+    assertEquals(XA_OK, xaRes.prepare(xid));
+    xaRes.commit(xid, false);
+  }
+
+  @Test
+  void twoPhasePrepareReadOnly() throws Exception {
+    Xid xid = new CustomXid(1);
+    conn.setReadOnly(true);
+    xaRes.start(xid, XAResource.TMNOFLAGS);
+    conn.createStatement().executeQuery("SELECT * FROM testxa1");
+    xaRes.end(xid, XAResource.TMSUCCESS);
+    assertEquals(XA_RDONLY, xaRes.prepare(xid));
     xaRes.commit(xid, false);
   }
 

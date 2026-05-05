@@ -5,19 +5,20 @@
 
 package org.postgresql.test.jdbc42;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assume.assumeTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.test.TestUtil;
 import org.postgresql.test.jdbc2.BaseTest4;
 
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
-import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedClass;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -47,7 +48,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 
-@RunWith(Parameterized.class)
+@ParameterizedClass
+@MethodSource("data")
+@Isolated("Uses TimeZone.setDefault")
 public class SetObject310Test extends BaseTest4 {
   private static final TimeZone saveTZ = TimeZone.getDefault();
 
@@ -75,7 +78,6 @@ public class SetObject310Test extends BaseTest4 {
     setBinaryMode(binaryMode);
   }
 
-  @Parameterized.Parameters(name = "binary = {0}")
   public static Iterable<Object[]> data() {
     Collection<Object[]> ids = new ArrayList<>();
     for (BaseTest4.BinaryMode binaryMode : BaseTest4.BinaryMode.values()) {
@@ -84,10 +86,10 @@ public class SetObject310Test extends BaseTest4 {
     return ids;
   }
 
-  @BeforeClass
+  @BeforeAll
   public static void createTables() throws Exception {
     try (Connection con = TestUtil.openDB()) {
-      TestUtil.createTable(con, "table1", "timestamp_without_time_zone_column timestamp without time zone,"
+      TestUtil.createTable(con, "testsetobj310", "timestamp_without_time_zone_column timestamp without time zone,"
               + "timestamp_with_time_zone_column timestamp with time zone,"
               + "date_column date,"
               + "time_without_time_zone_column time without time zone,"
@@ -96,10 +98,10 @@ public class SetObject310Test extends BaseTest4 {
     }
   }
 
-  @AfterClass
+  @AfterAll
   public static void dropTables() throws Exception {
     try (Connection con = TestUtil.openDB()) {
-      TestUtil.dropTable(con, "table1");
+      TestUtil.dropTable(con, "testsetobj310");
     }
     TimeZone.setDefault(saveTZ);
   }
@@ -107,11 +109,11 @@ public class SetObject310Test extends BaseTest4 {
   @Override
   public void setUp() throws Exception {
     super.setUp();
-    TestUtil.execute(con, "delete from table1");
+    TestUtil.execute(con, "delete from testsetobj310");
   }
 
   private void insert(Object data, String columnName, Integer type) throws SQLException {
-    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("table1", columnName, "?"));
+    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("testsetobj310", columnName, "?"));
     try {
       if (type != null) {
         ps.setObject(1, data, type);
@@ -127,7 +129,7 @@ public class SetObject310Test extends BaseTest4 {
   private String readString(String columnName) throws SQLException {
     Statement st = con.createStatement();
     try {
-      ResultSet rs = st.executeQuery(TestUtil.selectSQL("table1", columnName));
+      ResultSet rs = st.executeQuery(TestUtil.selectSQL("testsetobj310", columnName));
       try {
         assertNotNull(rs);
         assertTrue(rs.next());
@@ -159,7 +161,7 @@ public class SetObject310Test extends BaseTest4 {
   }
 
   private <T> T insertThenReadWithoutType(Object data, String columnName, Class<T> expectedType, boolean checkRoundtrip) throws SQLException {
-    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("table1", columnName, "?"));
+    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("testsetobj310", columnName, "?"));
     try {
       ps.setObject(1, data);
       assertEquals(1, ps.executeUpdate());
@@ -169,14 +171,13 @@ public class SetObject310Test extends BaseTest4 {
 
     Statement st = con.createStatement();
     try {
-      ResultSet rs = st.executeQuery(TestUtil.selectSQL("table1", columnName));
+      ResultSet rs = st.executeQuery(TestUtil.selectSQL("testsetobj310", columnName));
       try {
         assertNotNull(rs);
 
         assertTrue(rs.next());
         if (checkRoundtrip) {
-          assertEquals("Roundtrip set/getObject with type should return same result",
-              data, rs.getObject(1, data.getClass()));
+          assertEquals(data, rs.getObject(1, data.getClass()), "Roundtrip set/getObject with type should return same result");
         }
         return expectedType.cast(rs.getObject(1));
       } finally {
@@ -192,7 +193,7 @@ public class SetObject310Test extends BaseTest4 {
   }
 
   private <T> T insertThenReadWithType(Object data, int sqlType, String columnName, Class<T> expectedType, boolean checkRoundtrip) throws SQLException {
-    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("table1", columnName, "?"));
+    PreparedStatement ps = con.prepareStatement(TestUtil.insertSQL("testsetobj310", columnName, "?"));
     try {
       ps.setObject(1, data, sqlType);
       assertEquals(1, ps.executeUpdate());
@@ -202,14 +203,16 @@ public class SetObject310Test extends BaseTest4 {
 
     Statement st = con.createStatement();
     try {
-      ResultSet rs = st.executeQuery(TestUtil.selectSQL("table1", columnName));
+      ResultSet rs = st.executeQuery(TestUtil.selectSQL("testsetobj310", columnName));
       try {
         assertNotNull(rs);
 
         assertTrue(rs.next());
         if (checkRoundtrip) {
-          assertEquals("Roundtrip set/getObject with type should return same result",
-              data, rs.getObject(1, data.getClass()));
+          assertEquals(
+              data,
+              rs.getObject(1, data.getClass()),
+              "Roundtrip set/getObject with type should return same result");
         }
         return expectedType.cast(rs.getObject(1));
       } finally {
@@ -223,7 +226,7 @@ public class SetObject310Test extends BaseTest4 {
   private void deleteRows() throws SQLException {
     Statement st = con.createStatement();
     try {
-      st.executeUpdate("DELETE FROM table1");
+      st.executeUpdate("DELETE FROM testsetobj310");
     } finally {
       st.close();
     }
@@ -269,7 +272,7 @@ public class SetObject310Test extends BaseTest4 {
     }
   }
 
-  private List<String> getDatesToTest() {
+  private static List<String> getDatesToTest() {
     return Arrays.asList("2015-09-03T12:00:00", "2015-06-30T23:59:58",
             "1997-06-30T23:59:59", "1997-07-01T00:00:00", "2012-06-30T23:59:59", "2012-07-01T00:00:00",
             "2015-06-30T23:59:59", "2015-07-01T00:00:00", "2005-12-31T23:59:59", "2006-01-01T00:00:00",
@@ -293,7 +296,7 @@ public class SetObject310Test extends BaseTest4 {
             "2000-10-29T04:00:01", "2000-10-29T04:00:00.000001");
   }
 
-  private List<String> getZoneIdsToTest() {
+  private static List<String> getZoneIdsToTest() {
     List<String> zoneIdsToTest = new ArrayList<>();
     zoneIdsToTest.add("Africa/Casablanca"); // It is something like GMT+0..GMT+1
     zoneIdsToTest.add("America/Adak"); // It is something like GMT-10..GMT-9
@@ -311,14 +314,16 @@ public class SetObject310Test extends BaseTest4 {
     TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
     String readBack = insertThenReadStringWithoutType(localDateTime, "timestamp_without_time_zone_column");
     assertEquals(
-        "LocalDateTime=" + localDateTime + ", with TimeZone.default=" + zoneId + ", setObject(int, Object)",
-        expected, readBack);
+        expected,
+        readBack,
+        () -> "LocalDateTime=" + localDateTime + ", with TimeZone.default=" + zoneId + ", setObject(int, Object)");
     deleteRows();
 
     readBack = insertThenReadStringWithType(localDateTime, "timestamp_without_time_zone_column");
     assertEquals(
-        "LocalDateTime=" + localDateTime + ", with TimeZone.default=" + zoneId + ", setObject(int, Object, TIMESTAMP)",
-        expected, readBack);
+        expected,
+        readBack,
+        () -> "LocalDateTime=" + localDateTime + ", with TimeZone.default=" + zoneId + ", setObject(int, Object, TIMESTAMP)");
     deleteRows();
   }
 
@@ -335,15 +340,17 @@ public class SetObject310Test extends BaseTest4 {
           String noType = rs.getString(1);
           OffsetDateTime noTypeRes = parseBackendTimestamp(noType);
           assertEquals(
-              "OffsetDateTime=" + data + " (with ZoneId=" + dataZone + "), with TimeZone.default="
-                  + storeZone + ", setObject(int, Object)", data.toInstant(),
-              noTypeRes.toInstant());
+              data.toInstant(),
+              noTypeRes.toInstant(),
+              () -> "OffsetDateTime=" + data + " (with ZoneId=" + dataZone + "), with TimeZone"
+                  + ".default=" + storeZone + ", setObject(int, Object)");
           String withType = rs.getString(2);
           OffsetDateTime withTypeRes = parseBackendTimestamp(withType);
           assertEquals(
-              "OffsetDateTime=" + data + " (with ZoneId=" + dataZone + "), with TimeZone.default="
-                  + storeZone + ", setObject(int, Object, TIMESTAMP_WITH_TIMEZONE)",
-              data.toInstant(), withTypeRes.toInstant());
+              data.toInstant(),
+              withTypeRes.toInstant(),
+              () -> "OffsetDateTime=" + data + " (with ZoneId=" + dataZone + "), with TimeZone"
+                  + ".default=" + storeZone + ", setObject(int, Object, TIMESTAMP_WITH_TIMEZONE)");
         }
       }
     }

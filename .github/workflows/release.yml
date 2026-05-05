@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: false
+        type: string
+        default: ''
+        description: Release version number (without v, defaults to gradle.properties)
+
+jobs:
+  publish-release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    permissions:
+      # write permission is required to create a GitHub release
+      contents: write
+      # write permission is required for autolabeler
+      # otherwise, read permission is required at least
+      pull-requests: read
+    steps:
+      - name: Validate input parameters
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        # language=bash
+        run: |
+          # Ensure we release from master or release/** branches, ensure version number follows semver
+          BRANCH_NAME=${GITHUB_REF##refs/heads/}
+          if [[ ! "$BRANCH_NAME" =~ ^(master|release/.+)$ ]]; then
+            echo "Error: Release must be created from 'master' or 'release/**' branch. Current branch is '$BRANCH_NAME'"
+            exit 1
+          fi
+
+          # Validate version follows semver or is empty
+          VERSION="$INPUT_VERSION"
+          if [[ -n "$VERSION" && ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Version must be blank or follow semantic versioning format (x.y.z). Got '$VERSION'"
+            exit 1
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Get the release version
+        id: release_version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        # language=bash
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
+            echo "Got release version from workflow input: $VERSION"
+          else
+            VERSION=$(grep "^pgjdbc.version=" gradle.properties | cut -d'=' -f2)
+            echo "Got release version from gradle.properties: $VERSION"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Check if tag exists
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          VERSION: ${{ steps.release_version.outputs.version }}
+        with:
+          # language=javascript
+          script: |
+             const tag = `REL${process.env.VERSION}`;
+             // Check if the tag exists
+             const { data: tags } = await github.rest.git.listMatchingRefs({
+                 owner: context.repo.owner,
+                 repo: context.repo.repo,
+                 ref: `tags/${tag}`
+             });
+             if (tags.length > 0) {
+                 core.setFailed(`Tag ${tag} already exists. Bump version in gradle.properties and try releasing again.`);
+             }
+
+      - name: Prepare git name and email
+        # language=bash
+        run: |
+          # Configure git user.name and user.email
+          # See https://github.com/actions/checkout?tab=readme-ov-file#push-a-commit-using-the-built-in-token
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        id: app_token
+        with:
+          app-id: ${{ vars.GH_BUMP_VERSION_APP_ID }}
+          private-key: ${{ secrets.GH_BUMP_VERSION_APP_KEY }}
+
+      - name: Update version in gradle.properties to ${{ steps.release_version.outputs.version }}
+        uses: ./.github/actions/update_version
+        with:
+          token: ${{ steps.app_token.outputs.token }}
+          version: ${{ steps.release_version.outputs.version }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: zulu
+          java-version: 21
+          server-id: central
+
+      # Publish to Central before generating a tag, so we don't need to drop the tag if
+      # Central deployment fails.
+      - name: Publish to Central Portal
+        uses: burrunan/gradle-cache-action@663fbad34e03c8f12b27f4999ac46e3d90f87eca # v3.0.1
+        with:
+          arguments: publishAggregationToCentralPortal
+          # language=properties
+          properties: |
+            release=true
+            centralPortalPublishingType=AUTOMATIC
+        env:
+          CENTRAL_PORTAL_USERNAME: ${{ secrets.NEXUS_USERNAME }}
+          CENTRAL_PORTAL_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          SIGNING_PGP_PRIVATE_KEY: ${{ secrets.RELEASE_PGP_PRIVATE_KEY }}
+          SIGNING_PGP_PASSPHRASE: ${{ secrets.RELEASE_PGP_PASSPHRASE }}
+
+      - name: Publish GitHub release
+        uses: release-drafter/release-drafter@6a93d829887aa2e0748befe2e808c66c0ec6e4c7 # v6.4.0
+        id: publish_release
+        with:
+          disable-autolabeler: true
+          publish: true
+          latest: ${{ github.ref_name == github.event.repository.default_branch }}
+          version: ${{ steps.release_version.outputs.version }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute the next patch version
+        id: next_version
+        env:
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
+        # language=bash
+        run: |
+          # Compute the next patch version
+          IFS='.' read -r major minor patch <<< "$RELEASE_VERSION"
+          next_version="${major}.${minor}.$((patch + 1))"
+          echo "Next version: $next_version"
+          echo "version=$next_version" >> "$GITHUB_OUTPUT"
+
+      - name: Update version in gradle.properties to ${{ steps.next_version.outputs.version }}
+        uses: ./.github/actions/update_version
+        with:
+          token: ${{ steps.app_token.outputs.token }}
+          version: ${{ steps.next_version.outputs.version }}

@@ -14,16 +14,20 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import org.postgresql.PGProperty;
 import org.postgresql.core.ServerVersion;
 import org.postgresql.test.TestUtil;
+import org.postgresql.test.annotations.EnabledForServerVersionRange;
 import org.postgresql.test.jdbc2.BaseTest4.BinaryMode;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedClass;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.sql.Connection;
@@ -43,12 +47,19 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 
-/*
+/**
  * TestCase to test the internal functionality of org.postgresql.jdbc2.DatabaseMetaData
- *
  */
+@ParameterizedClass
+@MethodSource("data")
 public class DatabaseMetaDataTest {
   private Connection con;
+
+  private final BinaryMode binaryMode;
+
+  public DatabaseMetaDataTest(BinaryMode binaryMode) {
+    this.binaryMode = binaryMode;
+  }
 
   public static Iterable<Object[]> data() {
     Collection<Object[]> ids = new ArrayList<>();
@@ -58,8 +69,125 @@ public class DatabaseMetaDataTest {
     return ids;
   }
 
+  @BeforeAll
+  static void createTables() throws Exception {
+    try (Connection con = TestUtil.openDB()) {
+      TestUtil.createTable(con, "bestrowid", "id int4 primary key");
+      TestUtil.createTable(con, "precision_test", "implicit_precision numeric");
+      TestUtil.dropSequence(con, "sercoltest_b_seq");
+      TestUtil.dropSequence(con, "sercoltest_c_seq");
+      TestUtil.createTable(con, "sercoltest", "a int, b serial, c bigserial");
+      TestUtil.createTable(con, "\"a\\\"", "a int4");
+      TestUtil.createTable(con, "\"a'\"", "a int4");
+      TestUtil.createTable(con, "arraytable", "a numeric(5,2)[], b varchar(100)[]");
+      TestUtil.createTable(con, "intarraytable", "a int4[], b int4[][]");
+      TestUtil.dropType(con, "custom");
+      TestUtil.dropType(con, "_custom");
+      TestUtil.createCompositeType(con, "custom", "i int", false);
+      TestUtil.createCompositeType(con, "_custom", "f float", false);
+
+      // create a table and multiple comments on it
+      TestUtil.createTable(con, "duplicate", "x text");
+      TestUtil.execute(con, "comment on table duplicate is 'duplicate table'");
+      TestUtil.execute(con, "create or replace function bar() returns integer language sql as $$ select 1 $$");
+      TestUtil.execute(con, "comment on function bar() is 'bar function'");
+      try (Connection conPriv = TestUtil.openPrivilegedDB()) {
+        TestUtil.execute(conPriv, "update pg_description set objoid = 'duplicate'::regclass where objoid = 'bar'::regproc");
+      }
+
+      Statement stmt = con.createStatement();
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION f1(int, varchar) RETURNS int AS 'SELECT 1;' LANGUAGE SQL");
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION f2(a int, b varchar) RETURNS int AS 'SELECT 1;' LANGUAGE SQL");
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION f3(IN a int, INOUT b varchar, OUT c timestamptz) AS $f$ BEGIN b := 'a'; c := now(); return; END; $f$ LANGUAGE plpgsql");
+      if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_4)) {
+        // RETURNS TABLE requires PostgreSQL 8.4+
+        stmt.execute(
+            "CREATE OR REPLACE FUNCTION f5() RETURNS TABLE (i int) LANGUAGE sql AS 'SELECT 1'");
+      }
+
+      // create a custom `&` operator, which caused failure with `&` usage in getIndexInfo()
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION f6(numeric, integer) returns integer as 'BEGIN return $1::integer & $2;END;' language plpgsql immutable;");
+      stmt.execute("DROP OPERATOR IF EXISTS & (numeric, integer)");
+      stmt.execute("CREATE OPERATOR & (LEFTARG = numeric, RIGHTARG = integer, PROCEDURE = f6)");
+
+      TestUtil.createDomain(con, "nndom", "int not null");
+      TestUtil.createDomain(con, "varbit2", "varbit(3)");
+      TestUtil.createDomain(con, "float83", "numeric(8,3)");
+
+      TestUtil.createTable(con, "domaintable", "id nndom, v varbit2, f float83");
+      stmt.close();
+
+      if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
+        String tableName = "pk_include_column";
+        String indexName = tableName + "_pkey";
+        TestUtil.createTable(con, tableName, "a INT, b INT, c INT, d INT");
+
+        String createIndexStmt = "CREATE UNIQUE INDEX IF NOT EXISTS " + indexName
+            + " ON " + tableName + " (b,d) INCLUDE (a)";
+        TestUtil.execute(con, createIndexStmt);
+
+        String addPrimaryKeyStmt = "ALTER TABLE " + tableName + " ADD PRIMARY KEY USING INDEX " + indexName;
+        TestUtil.execute(con, addPrimaryKeyStmt);
+      }
+
+      if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v12) ) {
+        TestUtil.createTable(con, "employee", "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, hours_per_week decimal(3,2), rate_per_hour decimal(3,2), gross_pay decimal GENERATED ALWAYS AS (hours_per_week * rate_per_hour) STORED");
+      }
+    }
+  }
+
+  @AfterAll
+  static void dropTables() throws Exception {
+    try (Connection con = TestUtil.openDB()) {
+      TestUtil.execute(con, "drop function bar()");
+      TestUtil.dropTable(con, "duplicate");
+      TestUtil.dropTable(con, "bestrowid");
+      TestUtil.dropTable(con, "sercoltest");
+      TestUtil.dropSequence(con, "sercoltest_b_seq");
+      TestUtil.dropSequence(con, "sercoltest_c_seq");
+      TestUtil.dropTable(con, "precision_test");
+      TestUtil.dropTable(con, "\"a\\\"");
+      TestUtil.dropTable(con, "\"a'\"");
+      TestUtil.dropTable(con, "arraytable");
+      TestUtil.dropTable(con, "intarraytable");
+      TestUtil.dropTable(con, "customtable");
+      TestUtil.dropType(con, "custom");
+      TestUtil.dropType(con, "_custom");
+
+      Statement stmt = con.createStatement();
+      stmt.execute("DROP FUNCTION f1(int, varchar)");
+      stmt.execute("DROP FUNCTION f2(int, varchar)");
+      stmt.execute("DROP FUNCTION f3(int, varchar)");
+      stmt.execute("DROP OPERATOR IF EXISTS & (numeric, integer)");
+      stmt.execute("DROP FUNCTION f6(numeric, integer)");
+      TestUtil.dropTable(con, "domaintable");
+      TestUtil.dropDomain(con, "nndom");
+      TestUtil.dropDomain(con, "varbit2");
+      TestUtil.dropDomain(con, "float83");
+
+      if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v11) ) {
+        TestUtil.dropTable(con, "pk_include_column");
+      }
+
+      if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v12) ) {
+        TestUtil.dropTable(con, "employee");
+      }
+
+      // Drop metadatatest last (also dropped in @AfterEach, but ensure cleanup)
+      TestUtil.execute(con, "DROP FUNCTION IF EXISTS f4(int)");
+      TestUtil.dropView(con, "viewtest");
+      TestUtil.dropTable(con, "metadatatest");
+
+      stmt.close();
+    }
+  }
+
   @BeforeEach
-  void setUp(BinaryMode binaryMode) throws Exception {
+  void setUp() throws Exception {
     if (binaryMode == BinaryMode.FORCE) {
       final Properties props = new Properties();
       PGProperty.PREPARE_THRESHOLD.set(props, -1);
@@ -67,133 +195,34 @@ public class DatabaseMetaDataTest {
     } else {
       con = TestUtil.openDB();
     }
+
+    // metadatatest is recreated per test because tests mutate it
+    // (drop columns, create indexes, revoke permissions)
     TestUtil.createTable(con, "metadatatest",
         "id int4, name text, updated timestamptz, colour text, quest text");
-    TestUtil.createTable(con, "precision_test", "implicit_precision numeric");
-    TestUtil.dropSequence(con, "sercoltest_b_seq");
-    TestUtil.dropSequence(con, "sercoltest_c_seq");
-    TestUtil.createTable(con, "sercoltest", "a int, b serial, c bigserial");
-    TestUtil.createTable(con, "\"a\\\"", "a int4");
-    TestUtil.createTable(con, "\"a'\"", "a int4");
-    TestUtil.createTable(con, "arraytable", "a numeric(5,2)[], b varchar(100)[]");
-    TestUtil.createTable(con, "intarraytable", "a int4[], b int4[][]");
     TestUtil.createView(con, "viewtest", "SELECT id, quest FROM metadatatest");
-    TestUtil.dropType(con, "custom");
-    TestUtil.dropType(con, "_custom");
-    TestUtil.createCompositeType(con, "custom", "i int", false);
-    TestUtil.createCompositeType(con, "_custom", "f float", false);
-
-    // create a table and multiple comments on it
-    TestUtil.createTable(con, "duplicate", "x text");
-    TestUtil.execute(con, "comment on table duplicate is 'duplicate table'");
-    TestUtil.execute(con, "create or replace function bar() returns integer language sql as $$ select 1 $$");
-    TestUtil.execute(con, "comment on function bar() is 'bar function'");
-    try (Connection conPriv = TestUtil.openPrivilegedDB()) {
-      TestUtil.execute(conPriv, "update pg_description set objoid = 'duplicate'::regclass where objoid = 'bar'::regproc");
-    }
-
+    Statement stmt = con.createStatement();
+    stmt.execute("comment on table metadatatest is 'this is a table comment'");
+    stmt.execute("comment on column metadatatest.id is 'this is a column comment'");
+    stmt.execute(
+        "CREATE OR REPLACE FUNCTION f4(int) RETURNS metadatatest AS 'SELECT 1, ''a''::text, now(), ''c''::text, ''q''::text' LANGUAGE SQL");
     // 8.2 does not support arrays of composite types
     TestUtil.createTable(con, "customtable", "c1 custom, c2 _custom"
         + (TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_3) ? ", c3 custom[], c4 _custom[]" : ""));
-
-    Statement stmt = con.createStatement();
-    // we add the following comments to ensure the joins to the comments
-    // are done correctly. This ensures we correctly test that case.
-    stmt.execute("comment on table metadatatest is 'this is a table comment'");
-    stmt.execute("comment on column metadatatest.id is 'this is a column comment'");
-
-    stmt.execute(
-        "CREATE OR REPLACE FUNCTION f1(int, varchar) RETURNS int AS 'SELECT 1;' LANGUAGE SQL");
-    stmt.execute(
-        "CREATE OR REPLACE FUNCTION f2(a int, b varchar) RETURNS int AS 'SELECT 1;' LANGUAGE SQL");
-    stmt.execute(
-        "CREATE OR REPLACE FUNCTION f3(IN a int, INOUT b varchar, OUT c timestamptz) AS $f$ BEGIN b := 'a'; c := now(); return; END; $f$ LANGUAGE plpgsql");
-    stmt.execute(
-        "CREATE OR REPLACE FUNCTION f4(int) RETURNS metadatatest AS 'SELECT 1, ''a''::text, now(), ''c''::text, ''q''::text' LANGUAGE SQL");
-    if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_4)) {
-      // RETURNS TABLE requires PostgreSQL 8.4+
-      stmt.execute(
-          "CREATE OR REPLACE FUNCTION f5() RETURNS TABLE (i int) LANGUAGE sql AS 'SELECT 1'");
-    }
-
-    // create a custom `&` operator, which caused failure with `&` usage in getIndexInfo()
-    stmt.execute(
-        "CREATE OR REPLACE FUNCTION f6(numeric, integer) returns integer as 'BEGIN return $1::integer & $2;END;' language plpgsql immutable;");
-    stmt.execute("DROP OPERATOR IF EXISTS & (numeric, integer)");
-    stmt.execute("CREATE OPERATOR & (LEFTARG = numeric, RIGHTARG = integer, PROCEDURE = f6)");
-
-    TestUtil.createDomain(con, "nndom", "int not null");
-    TestUtil.createDomain(con, "varbit2", "varbit(3)");
-    TestUtil.createDomain(con, "float83", "numeric(8,3)");
-
-    TestUtil.createTable(con, "domaintable", "id nndom, v varbit2, f float83");
     stmt.close();
-
-    if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
-      String tableName = "pk_include_column";
-      String indexName = tableName + "_pkey";
-      TestUtil.createTable(con, tableName, "a INT, b INT, c INT, d INT");
-
-      String createIndexStmt = "CREATE UNIQUE INDEX IF NOT EXISTS " + indexName
-          + " ON " + tableName + " (b,d) INCLUDE (a)";
-      TestUtil.execute(con, createIndexStmt);
-
-      String addPrimaryKeyStmt = "ALTER TABLE " + tableName + " ADD PRIMARY KEY USING INDEX " + indexName;
-      TestUtil.execute(con, addPrimaryKeyStmt);
-    }
-
-    if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v12) ) {
-      TestUtil.createTable(con, "employee", "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, hours_per_week decimal(3,2), rate_per_hour decimal(3,2), gross_pay decimal GENERATED ALWAYS AS (hours_per_week * rate_per_hour) STORED");
-    }
   }
 
   @AfterEach
   void tearDown() throws Exception {
-    // Drop function first because it depends on the
-    // metadatatest table's type
-    Statement stmt = con.createStatement();
-    stmt.execute("DROP FUNCTION f4(int)");
-    TestUtil.execute(con, "drop function bar()");
-    TestUtil.dropTable(con, "duplicate");
-
+    TestUtil.execute(con, "DROP FUNCTION IF EXISTS f4(int)");
+    TestUtil.dropTable(con, "customtable");
     TestUtil.dropView(con, "viewtest");
     TestUtil.dropTable(con, "metadatatest");
-    TestUtil.dropTable(con, "sercoltest");
-    TestUtil.dropSequence(con, "sercoltest_b_seq");
-    TestUtil.dropSequence(con, "sercoltest_c_seq");
-    TestUtil.dropTable(con, "precision_test");
-    TestUtil.dropTable(con, "\"a\\\"");
-    TestUtil.dropTable(con, "\"a'\"");
-    TestUtil.dropTable(con, "arraytable");
-    TestUtil.dropTable(con, "intarraytable");
-    TestUtil.dropTable(con, "customtable");
-    TestUtil.dropType(con, "custom");
-    TestUtil.dropType(con, "_custom");
-
-    stmt.execute("DROP FUNCTION f1(int, varchar)");
-    stmt.execute("DROP FUNCTION f2(int, varchar)");
-    stmt.execute("DROP FUNCTION f3(int, varchar)");
-    stmt.execute("DROP OPERATOR IF EXISTS & (numeric, integer)");
-    stmt.execute("DROP FUNCTION f6(numeric, integer)");
-    TestUtil.dropTable(con, "domaintable");
-    TestUtil.dropDomain(con, "nndom");
-    TestUtil.dropDomain(con, "varbit2");
-    TestUtil.dropDomain(con, "float83");
-
-    if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v11) ) {
-      TestUtil.dropTable(con, "pk_include_column");
-    }
-
-    if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v12) ) {
-      TestUtil.dropTable(con, "employee");
-    }
-
     TestUtil.closeDB(con);
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void arrayTypeInfo(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void arrayTypeInfo() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getColumns(null, null, "intarraytable", "a");
     assertTrue(rs.next());
@@ -206,9 +235,8 @@ public class DatabaseMetaDataTest {
     TestUtil.closeQuietly(rs);
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void arrayInt4DoubleDim(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void arrayInt4DoubleDim() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getColumns(null, null, "intarraytable", "b");
     assertTrue(rs.next());
@@ -219,9 +247,8 @@ public class DatabaseMetaDataTest {
     assertEquals("_int4", rs.getString("TYPE_NAME")); // even int4[][] is represented as _int4
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void customArrayTypeInfo(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void customArrayTypeInfo() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet res = dbmd.getColumns(null, null, "customtable", null);
     assertTrue(res.next());
@@ -256,9 +283,38 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void tables(BinaryMode binaryMode) throws Exception {
+  @Test
+  void tables_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws Exception {
+    DatabaseMetaData dbmd = con.getMetaData();
+    assertNotNull(dbmd);
+
+    ResultSet rs = dbmd.getTables("", "", "metadatates%", new String[]{"TABLE"});
+    assertFalse(rs.next());
+    rs.close();
+
+    rs = dbmd.getColumns("", "", "meta%", "%");
+    assertFalse(rs.next());
+    rs.close();
+  }
+
+  @Test
+  void tables_whenWrongCatalogGetMetaData_expectNoException() throws Exception {
+    DatabaseMetaData dbmd = con.getMetaData();
+    assertNotNull(dbmd);
+
+    ResultSet rs = dbmd.getTables("FakeCatalog", "", null, new String[]{"TABLE"});
+    assertFalse(rs.next());
+
+    ResultSetMetaData resultSetMetaData = rs.getMetaData();
+    for (int col = 1; col <= resultSetMetaData.getColumnCount(); col++) {
+      resultSetMetaData.getColumnLabel(col);
+    }
+
+    rs.close();
+  }
+
+  @Test
+  void tables() throws Exception {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
 
@@ -280,7 +336,7 @@ public class DatabaseMetaDataTest {
 
     rs.close();
 
-    rs = dbmd.getColumns("", "", "meta%", "%");
+    rs = dbmd.getColumns(null, null, "meta%", "%");
     assertTrue(rs.next());
     assertEquals("metadatatest", rs.getString("TABLE_NAME"));
     assertEquals("id", rs.getString("COLUMN_NAME"));
@@ -297,267 +353,390 @@ public class DatabaseMetaDataTest {
     assertEquals(Types.TIMESTAMP, rs.getInt("DATA_TYPE"));
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void crossReference(BinaryMode binaryMode) throws Exception {
-    Connection con1 = TestUtil.openDB();
+  @Test
+  void crossReference_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "vv", "a int not null, b int not null, constraint vv_pkey primary key ( a, b )");
 
-    TestUtil.createTable(con1, "vv", "a int not null, b int not null, constraint vv_pkey primary key ( a, b )");
+      TestUtil.createTable(con1, "ww",
+          "m int not null, n int not null, constraint m_pkey primary key ( m, n ), constraint ww_m_fkey foreign key ( m, n ) references vv ( a, b )");
 
-    TestUtil.createTable(con1, "ww",
-        "m int not null, n int not null, constraint m_pkey primary key ( m, n ), constraint ww_m_fkey foreign key ( m, n ) references vv ( a, b )");
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
 
-    DatabaseMetaData dbmd = con.getMetaData();
-    assertNotNull(dbmd);
+      ResultSet rs = dbmd.getCrossReference("", "", "vv", null, null, "ww");
+      assertFalse(rs.next());
 
-    ResultSet rs = dbmd.getCrossReference(null, "", "vv", null, "", "ww");
-    String[] expectedPkColumnNames = new String[]{"a", "b"};
-    String[] expectedFkColumnNames = new String[]{"m", "n"};
-    int numRows = 0;
-
-    for (int j = 1; rs.next(); j++) {
-
-      String pkTableName = rs.getString("PKTABLE_NAME");
-      assertEquals("vv", pkTableName);
-
-      String pkColumnName = rs.getString("PKCOLUMN_NAME");
-      assertEquals(expectedPkColumnNames[j - 1], pkColumnName);
-
-      String fkTableName = rs.getString("FKTABLE_NAME");
-      assertEquals("ww", fkTableName);
-
-      String fkColumnName = rs.getString("FKCOLUMN_NAME");
-      assertEquals(expectedFkColumnNames[j - 1], fkColumnName);
-
-      String fkName = rs.getString("FK_NAME");
-      assertEquals("ww_m_fkey", fkName);
-
-      String pkName = rs.getString("PK_NAME");
-      assertEquals("vv_pkey", pkName);
-
-      int keySeq = rs.getInt("KEY_SEQ");
-      assertEquals(j, keySeq);
-      numRows += 1;
+      TestUtil.dropTable(con1, "vv");
+      TestUtil.dropTable(con1, "ww");
     }
-    assertEquals(2, numRows);
-
-    TestUtil.dropTable(con1, "vv");
-    TestUtil.dropTable(con1, "ww");
-    TestUtil.closeDB(con1);
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void foreignKeyActions(BinaryMode binaryMode) throws Exception {
-    Connection conn = TestUtil.openDB();
-    TestUtil.createTable(conn, "pkt", "id int primary key");
-    TestUtil.createTable(conn, "fkt1",
-        "id int references pkt on update restrict on delete cascade");
-    TestUtil.createTable(conn, "fkt2",
-        "id int references pkt on update set null on delete set default");
-    DatabaseMetaData dbmd = conn.getMetaData();
+  @Test
+  void crossReference() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "vv", "a int not null, b int not null, constraint vv_pkey primary key ( a, b )");
 
-    ResultSet rs = dbmd.getImportedKeys(null, "", "fkt1");
-    assertTrue(rs.next());
-    assertEquals(DatabaseMetaData.importedKeyRestrict, rs.getInt("UPDATE_RULE"));
-    assertEquals(DatabaseMetaData.importedKeyCascade, rs.getInt("DELETE_RULE"));
-    rs.close();
+      TestUtil.createTable(con1, "ww",
+          "m int not null, n int not null, constraint m_pkey primary key ( m, n ), constraint ww_m_fkey foreign key ( m, n ) references vv ( a, b )");
 
-    rs = dbmd.getImportedKeys(null, "", "fkt2");
-    assertTrue(rs.next());
-    assertEquals(DatabaseMetaData.importedKeySetNull, rs.getInt("UPDATE_RULE"));
-    assertEquals(DatabaseMetaData.importedKeySetDefault, rs.getInt("DELETE_RULE"));
-    rs.close();
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
 
-    TestUtil.dropTable(conn, "fkt2");
-    TestUtil.dropTable(conn, "fkt1");
-    TestUtil.dropTable(conn, "pkt");
-    TestUtil.closeDB(conn);
-  }
+      ResultSet rs = dbmd.getCrossReference(null, null, "vv", null, null, "ww");
+      String[] expectedPkColumnNames = new String[]{"a", "b"};
+      String[] expectedFkColumnNames = new String[]{"m", "n"};
+      int numRows = 0;
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void foreignKeysToUniqueIndexes(BinaryMode binaryMode) throws Exception {
-    Connection con1 = TestUtil.openDB();
-    TestUtil.createTable(con1, "pkt",
-        "a int not null, b int not null, CONSTRAINT pkt_pk_a PRIMARY KEY (a), CONSTRAINT pkt_un_b UNIQUE (b)");
-    TestUtil.createTable(con1, "fkt",
-        "c int, d int, CONSTRAINT fkt_fk_c FOREIGN KEY (c) REFERENCES pkt(b)");
+      for (int j = 1; rs.next(); j++) {
 
-    DatabaseMetaData dbmd = con.getMetaData();
-    ResultSet rs = dbmd.getImportedKeys("", "", "fkt");
-    int j = 0;
-    for (; rs.next(); j++) {
-      assertEquals("pkt", rs.getString("PKTABLE_NAME"));
-      assertEquals("fkt", rs.getString("FKTABLE_NAME"));
-      assertEquals("pkt_un_b", rs.getString("PK_NAME"));
-      assertEquals("b", rs.getString("PKCOLUMN_NAME"));
+        String pkTableName = rs.getString("PKTABLE_NAME");
+        assertEquals("vv", pkTableName);
+
+        String pkColumnName = rs.getString("PKCOLUMN_NAME");
+        assertEquals(expectedPkColumnNames[j - 1], pkColumnName);
+
+        String fkTableName = rs.getString("FKTABLE_NAME");
+        assertEquals("ww", fkTableName);
+
+        String fkColumnName = rs.getString("FKCOLUMN_NAME");
+        assertEquals(expectedFkColumnNames[j - 1], fkColumnName);
+
+        String fkName = rs.getString("FK_NAME");
+        assertEquals("ww_m_fkey", fkName);
+
+        String pkName = rs.getString("PK_NAME");
+        assertEquals("vv_pkey", pkName);
+
+        int keySeq = rs.getInt("KEY_SEQ");
+        assertEquals(j, keySeq);
+        numRows += 1;
+      }
+      assertEquals(2, numRows);
+
+      TestUtil.dropTable(con1, "vv");
+      TestUtil.dropTable(con1, "ww");
     }
-    assertEquals(1, j);
-
-    TestUtil.dropTable(con1, "fkt");
-    TestUtil.dropTable(con1, "pkt");
-    con1.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void multiColumnForeignKeys(BinaryMode binaryMode) throws Exception {
-    Connection con1 = TestUtil.openDB();
-    TestUtil.createTable(con1, "pkt",
-        "a int not null, b int not null, CONSTRAINT pkt_pk PRIMARY KEY (a,b)");
-    TestUtil.createTable(con1, "fkt",
-        "c int, d int, CONSTRAINT fkt_fk_pkt FOREIGN KEY (c,d) REFERENCES pkt(b,a)");
+  @Test
+  void foreignKeyActions_whenSchemaArgEmpty_expectNoResults() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.createTable(conn, "pkt", "id int primary key");
+      TestUtil.createTable(conn, "fkt1",
+          "id int references pkt on update restrict on delete cascade");
+      TestUtil.createTable(conn, "fkt2",
+          "id int references pkt on update set null on delete set default");
+      DatabaseMetaData dbmd = conn.getMetaData();
 
-    DatabaseMetaData dbmd = con.getMetaData();
-    ResultSet rs = dbmd.getImportedKeys("", "", "fkt");
-    int j = 0;
-    for (; rs.next(); j++) {
-      assertEquals("pkt", rs.getString("PKTABLE_NAME"));
-      assertEquals("fkt", rs.getString("FKTABLE_NAME"));
-      assertEquals(j + 1, rs.getInt("KEY_SEQ"));
-      if (j == 0) {
+      ResultSet rs = dbmd.getImportedKeys(null, "", "fkt1");
+      assertFalse(rs.next());
+      rs.close();
+
+      rs = dbmd.getImportedKeys(null, "", "fkt2");
+      assertFalse(rs.next());
+      rs.close();
+
+      TestUtil.dropTable(conn, "fkt2");
+      TestUtil.dropTable(conn, "fkt1");
+      TestUtil.dropTable(conn, "pkt");
+    }
+  }
+
+  @Test
+  void foreignKeyActions() throws Exception {
+    try (Connection conn = TestUtil.openDB()) {
+      TestUtil.createTable(conn, "pkt", "id int primary key");
+      TestUtil.createTable(conn, "fkt1",
+          "id int references pkt on update restrict on delete cascade");
+      TestUtil.createTable(conn, "fkt2",
+          "id int references pkt on update set null on delete set default");
+      DatabaseMetaData dbmd = conn.getMetaData();
+
+      ResultSet rs = dbmd.getImportedKeys(null, null, "fkt1");
+      assertTrue(rs.next());
+      assertEquals(DatabaseMetaData.importedKeyRestrict, rs.getInt("UPDATE_RULE"));
+      assertEquals(DatabaseMetaData.importedKeyCascade, rs.getInt("DELETE_RULE"));
+      rs.close();
+
+      rs = dbmd.getImportedKeys(null, null, "fkt2");
+      assertTrue(rs.next());
+      assertEquals(DatabaseMetaData.importedKeySetNull, rs.getInt("UPDATE_RULE"));
+      assertEquals(DatabaseMetaData.importedKeySetDefault, rs.getInt("DELETE_RULE"));
+      rs.close();
+
+      TestUtil.dropTable(conn, "fkt2");
+      TestUtil.dropTable(conn, "fkt1");
+      TestUtil.dropTable(conn, "pkt");
+    }
+  }
+
+  @Test
+  void foreignKeysToUniqueIndexes_whenCatalogAndSchemaArgsEmpty_expect() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "pkt",
+          "a int not null, b int not null, CONSTRAINT pkt_pk_a PRIMARY KEY (a), CONSTRAINT pkt_un_b UNIQUE (b)");
+      TestUtil.createTable(con1, "fkt",
+          "c int, d int, CONSTRAINT fkt_fk_c FOREIGN KEY (c) REFERENCES pkt(b)");
+
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getImportedKeys("", "", "fkt");
+      assertFalse(rs.next());
+
+      TestUtil.dropTable(con1, "fkt");
+      TestUtil.dropTable(con1, "pkt");
+    }
+  }
+
+  @Test
+  void foreignKeysToUniqueIndexes() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "pkt",
+          "a int not null, b int not null, CONSTRAINT pkt_pk_a PRIMARY KEY (a), CONSTRAINT pkt_un_b UNIQUE (b)");
+      TestUtil.createTable(con1, "fkt",
+          "c int, d int, CONSTRAINT fkt_fk_c FOREIGN KEY (c) REFERENCES pkt(b)");
+
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getImportedKeys(null, null, "fkt");
+      int j = 0;
+      for (; rs.next(); j++) {
+        assertEquals("pkt", rs.getString("PKTABLE_NAME"));
+        assertEquals("fkt", rs.getString("FKTABLE_NAME"));
+        assertEquals("pkt_un_b", rs.getString("PK_NAME"));
         assertEquals("b", rs.getString("PKCOLUMN_NAME"));
-        assertEquals("c", rs.getString("FKCOLUMN_NAME"));
-      } else {
-        assertEquals("a", rs.getString("PKCOLUMN_NAME"));
-        assertEquals("d", rs.getString("FKCOLUMN_NAME"));
       }
-    }
-    assertEquals(2, j);
+      assertEquals(1, j);
 
-    TestUtil.dropTable(con1, "fkt");
-    TestUtil.dropTable(con1, "pkt");
-    con1.close();
+      TestUtil.dropTable(con1, "fkt");
+      TestUtil.dropTable(con1, "pkt");
+    }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void sameTableForeignKeys(BinaryMode binaryMode) throws Exception {
-    Connection con1 = TestUtil.openDB();
+  @Test
+  void multiColumnForeignKeys_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "pkt",
+          "a int not null, b int not null, CONSTRAINT pkt_pk PRIMARY KEY (a,b)");
+      TestUtil.createTable(con1, "fkt",
+          "c int, d int, CONSTRAINT fkt_fk_pkt FOREIGN KEY (c,d) REFERENCES pkt(b,a)");
 
-    TestUtil.createTable(con1, "person",
-        "FIRST_NAME character varying(100) NOT NULL," + "LAST_NAME character varying(100) NOT NULL,"
-            + "FIRST_NAME_PARENT_1 character varying(100),"
-            + "LAST_NAME_PARENT_1 character varying(100),"
-            + "FIRST_NAME_PARENT_2 character varying(100),"
-            + "LAST_NAME_PARENT_2 character varying(100),"
-            + "CONSTRAINT PERSON_pkey PRIMARY KEY (FIRST_NAME , LAST_NAME ),"
-            + "CONSTRAINT PARENT_1_fkey FOREIGN KEY (FIRST_NAME_PARENT_1, LAST_NAME_PARENT_1)"
-            + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
-            + "ON UPDATE CASCADE ON DELETE CASCADE,"
-            + "CONSTRAINT PARENT_2_fkey FOREIGN KEY (FIRST_NAME_PARENT_2, LAST_NAME_PARENT_2)"
-            + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
-            + "ON UPDATE CASCADE ON DELETE CASCADE");
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getImportedKeys("", "", "fkt");
+      assertFalse(rs.next());
 
-    DatabaseMetaData dbmd = con.getMetaData();
-    assertNotNull(dbmd);
-    ResultSet rs = dbmd.getImportedKeys(null, "", "person");
+      TestUtil.dropTable(con1, "fkt");
+      TestUtil.dropTable(con1, "pkt");
+    }
+  }
 
-    final List<String> fkNames = new ArrayList<>();
+  @Test
+  void multiColumnForeignKeys() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "pkt",
+          "a int not null, b int not null, CONSTRAINT pkt_pk PRIMARY KEY (a,b)");
+      TestUtil.createTable(con1, "fkt",
+          "c int, d int, CONSTRAINT fkt_fk_pkt FOREIGN KEY (c,d) REFERENCES pkt(b,a)");
 
-    int lastFieldCount = -1;
-    while (rs.next()) {
-      // destination table (all foreign keys point to the same)
-      String pkTableName = rs.getString("PKTABLE_NAME");
-      assertEquals("person", pkTableName);
-
-      // destination fields
-      String pkColumnName = rs.getString("PKCOLUMN_NAME");
-      assertTrue("first_name".equals(pkColumnName) || "last_name".equals(pkColumnName));
-
-      // source table (all foreign keys are in the same)
-      String fkTableName = rs.getString("FKTABLE_NAME");
-      assertEquals("person", fkTableName);
-
-      // foreign key name
-      String fkName = rs.getString("FK_NAME");
-      // sequence number within the foreign key
-      int seq = rs.getInt("KEY_SEQ");
-      if (seq == 1) {
-        // begin new foreign key
-        assertFalse(fkNames.contains(fkName));
-        fkNames.add(fkName);
-        // all foreign keys have 2 fields
-        assertTrue(lastFieldCount < 0 || lastFieldCount == 2);
-      } else {
-        // continue foreign key, i.e. fkName matches the last foreign key
-        assertEquals(fkNames.get(fkNames.size() - 1), fkName);
-        // see always increases by 1
-        assertEquals(seq, lastFieldCount + 1);
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getImportedKeys(null, null, "fkt");
+      int j = 0;
+      for (; rs.next(); j++) {
+        assertEquals("pkt", rs.getString("PKTABLE_NAME"));
+        assertEquals("fkt", rs.getString("FKTABLE_NAME"));
+        assertEquals(j + 1, rs.getInt("KEY_SEQ"));
+        if (j == 0) {
+          assertEquals("b", rs.getString("PKCOLUMN_NAME"));
+          assertEquals("c", rs.getString("FKCOLUMN_NAME"));
+        } else {
+          assertEquals("a", rs.getString("PKCOLUMN_NAME"));
+          assertEquals("d", rs.getString("FKCOLUMN_NAME"));
+        }
       }
-      lastFieldCount = seq;
-    }
-    // there's more than one foreign key from a table to another
-    assertEquals(2, fkNames.size());
+      assertEquals(2, j);
 
-    TestUtil.dropTable(con1, "person");
-    TestUtil.closeDB(con1);
+      TestUtil.dropTable(con1, "fkt");
+      TestUtil.dropTable(con1, "pkt");
+    }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void foreignKeys(BinaryMode binaryMode) throws Exception {
-    Connection con1 = TestUtil.openDB();
-    TestUtil.createTable(con1, "people", "id int4 primary key, name text");
-    TestUtil.createTable(con1, "policy", "id int4 primary key, name text");
+  @Test
+  void sameTableForeignKeys_whenSchemaArgEmpty_expectNoResults() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
 
-    TestUtil.createTable(con1, "users",
-        "id int4 primary key, people_id int4, policy_id int4,"
-            + "CONSTRAINT people FOREIGN KEY (people_id) references people(id),"
-            + "constraint policy FOREIGN KEY (policy_id) references policy(id)");
+      TestUtil.createTable(con1, "person",
+          "FIRST_NAME character varying(100) NOT NULL," + "LAST_NAME character varying(100) NOT NULL,"
+              + "FIRST_NAME_PARENT_1 character varying(100),"
+              + "LAST_NAME_PARENT_1 character varying(100),"
+              + "FIRST_NAME_PARENT_2 character varying(100),"
+              + "LAST_NAME_PARENT_2 character varying(100),"
+              + "CONSTRAINT PERSON_pkey PRIMARY KEY (FIRST_NAME , LAST_NAME ),"
+              + "CONSTRAINT PARENT_1_fkey FOREIGN KEY (FIRST_NAME_PARENT_1, LAST_NAME_PARENT_1)"
+              + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
+              + "ON UPDATE CASCADE ON DELETE CASCADE,"
+              + "CONSTRAINT PARENT_2_fkey FOREIGN KEY (FIRST_NAME_PARENT_2, LAST_NAME_PARENT_2)"
+              + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
+              + "ON UPDATE CASCADE ON DELETE CASCADE");
 
-    DatabaseMetaData dbmd = con.getMetaData();
-    assertNotNull(dbmd);
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
+      ResultSet rs = dbmd.getImportedKeys(null, "", "person");
+      assertFalse(rs.next());
 
-    ResultSet rs = dbmd.getImportedKeys(null, "", "users");
-    int j = 0;
-    for (; rs.next(); j++) {
-
-      String pkTableName = rs.getString("PKTABLE_NAME");
-      assertTrue("people".equals(pkTableName) || "policy".equals(pkTableName));
-
-      String pkColumnName = rs.getString("PKCOLUMN_NAME");
-      assertEquals("id", pkColumnName);
-
-      String fkTableName = rs.getString("FKTABLE_NAME");
-      assertEquals("users", fkTableName);
-
-      String fkColumnName = rs.getString("FKCOLUMN_NAME");
-      assertTrue("people_id".equals(fkColumnName) || "policy_id".equals(fkColumnName));
-
-      String fkName = rs.getString("FK_NAME");
-      assertTrue(fkName.startsWith("people") || fkName.startsWith("policy"));
-
-      String pkName = rs.getString("PK_NAME");
-      assertTrue("people_pkey".equals(pkName) || "policy_pkey".equals(pkName));
-
+      TestUtil.dropTable(con1, "person");
     }
-
-    assertEquals(2, j);
-
-    rs = dbmd.getExportedKeys(null, "", "people");
-
-    // this is hacky, but it will serve the purpose
-    assertTrue(rs.next());
-
-    assertEquals("people", rs.getString("PKTABLE_NAME"));
-    assertEquals("id", rs.getString("PKCOLUMN_NAME"));
-
-    assertEquals("users", rs.getString("FKTABLE_NAME"));
-    assertEquals("people_id", rs.getString("FKCOLUMN_NAME"));
-
-    assertTrue(rs.getString("FK_NAME").startsWith("people"));
-
-    TestUtil.dropTable(con1, "users");
-    TestUtil.dropTable(con1, "people");
-    TestUtil.dropTable(con1, "policy");
-    TestUtil.closeDB(con1);
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void numericPrecision(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void sameTableForeignKeys() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "person",
+          "FIRST_NAME character varying(100) NOT NULL," + "LAST_NAME character varying(100) NOT NULL,"
+              + "FIRST_NAME_PARENT_1 character varying(100),"
+              + "LAST_NAME_PARENT_1 character varying(100),"
+              + "FIRST_NAME_PARENT_2 character varying(100),"
+              + "LAST_NAME_PARENT_2 character varying(100),"
+              + "CONSTRAINT PERSON_pkey PRIMARY KEY (FIRST_NAME , LAST_NAME ),"
+              + "CONSTRAINT PARENT_1_fkey FOREIGN KEY (FIRST_NAME_PARENT_1, LAST_NAME_PARENT_1)"
+              + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
+              + "ON UPDATE CASCADE ON DELETE CASCADE,"
+              + "CONSTRAINT PARENT_2_fkey FOREIGN KEY (FIRST_NAME_PARENT_2, LAST_NAME_PARENT_2)"
+              + "REFERENCES PERSON (FIRST_NAME, LAST_NAME) MATCH SIMPLE "
+              + "ON UPDATE CASCADE ON DELETE CASCADE");
+
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
+      ResultSet rs = dbmd.getImportedKeys(null, null, "person");
+
+      final List<String> fkNames = new ArrayList<>();
+
+      int lastFieldCount = -1;
+      while (rs.next()) {
+        // destination table (all foreign keys point to the same)
+        String pkTableName = rs.getString("PKTABLE_NAME");
+        assertEquals("person", pkTableName);
+
+        // destination fields
+        String pkColumnName = rs.getString("PKCOLUMN_NAME");
+        assertTrue("first_name".equals(pkColumnName) || "last_name".equals(pkColumnName));
+
+        // source table (all foreign keys are in the same)
+        String fkTableName = rs.getString("FKTABLE_NAME");
+        assertEquals("person", fkTableName);
+
+        // foreign key name
+        String fkName = rs.getString("FK_NAME");
+        // sequence number within the foreign key
+        int seq = rs.getInt("KEY_SEQ");
+        if (seq == 1) {
+          // begin new foreign key
+          assertFalse(fkNames.contains(fkName));
+          fkNames.add(fkName);
+          // all foreign keys have 2 fields
+          assertTrue(lastFieldCount < 0 || lastFieldCount == 2);
+        } else {
+          // continue foreign key, i.e. fkName matches the last foreign key
+          assertEquals(fkNames.get(fkNames.size() - 1), fkName);
+          // see always increases by 1
+          assertEquals(seq, lastFieldCount + 1);
+        }
+        lastFieldCount = seq;
+      }
+      // there's more than one foreign key from a table to another
+      assertEquals(2, fkNames.size());
+
+      TestUtil.dropTable(con1, "person");
+    }
+  }
+
+  @Test
+  void foreignKeys_whenSchemaArgNull_expectNoResults() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "people", "id int4 primary key, name text");
+      TestUtil.createTable(con1, "policy", "id int4 primary key, name text");
+
+      TestUtil.createTable(con1, "users",
+          "id int4 primary key, people_id int4, policy_id int4,"
+              + "CONSTRAINT people FOREIGN KEY (people_id) references people(id),"
+              + "constraint policy FOREIGN KEY (policy_id) references policy(id)");
+
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
+
+      ResultSet rs = dbmd.getImportedKeys(null, "", "users");
+      assertFalse(rs.next());
+      rs.close();
+
+      rs = dbmd.getExportedKeys(null, "", "people");
+      assertFalse(rs.next());
+      rs.close();
+
+      TestUtil.dropTable(con1, "users");
+      TestUtil.dropTable(con1, "people");
+      TestUtil.dropTable(con1, "policy");
+    }
+  }
+
+  @Test
+  void foreignKeys() throws Exception {
+    try (Connection con1 = TestUtil.openDB()) {
+      TestUtil.createTable(con1, "people", "id int4 primary key, name text");
+      TestUtil.createTable(con1, "policy", "id int4 primary key, name text");
+
+      TestUtil.createTable(con1, "users",
+          "id int4 primary key, people_id int4, policy_id int4,"
+              + "CONSTRAINT people FOREIGN KEY (people_id) references people(id),"
+              + "constraint policy FOREIGN KEY (policy_id) references policy(id)");
+
+      DatabaseMetaData dbmd = con.getMetaData();
+      assertNotNull(dbmd);
+
+      ResultSet rs = dbmd.getImportedKeys(null, null, "users");
+      int j = 0;
+      for (; rs.next(); j++) {
+
+        String pkTableName = rs.getString("PKTABLE_NAME");
+        assertTrue("people".equals(pkTableName) || "policy".equals(pkTableName));
+
+        String pkColumnName = rs.getString("PKCOLUMN_NAME");
+        assertEquals("id", pkColumnName);
+
+        String fkTableName = rs.getString("FKTABLE_NAME");
+        assertEquals("users", fkTableName);
+
+        String fkColumnName = rs.getString("FKCOLUMN_NAME");
+        assertTrue("people_id".equals(fkColumnName) || "policy_id".equals(fkColumnName));
+
+        String fkName = rs.getString("FK_NAME");
+        assertTrue(fkName.startsWith("people") || fkName.startsWith("policy"));
+
+        String pkName = rs.getString("PK_NAME");
+        assertTrue("people_pkey".equals(pkName) || "policy_pkey".equals(pkName));
+
+      }
+
+      assertEquals(2, j);
+
+      rs = dbmd.getExportedKeys(null, null, "people");
+
+      // this is hacky, but it will serve the purpose
+      assertTrue(rs.next());
+
+      assertEquals("people", rs.getString("PKTABLE_NAME"));
+      assertEquals("id", rs.getString("PKCOLUMN_NAME"));
+
+      assertEquals("users", rs.getString("FKTABLE_NAME"));
+      assertEquals("people_id", rs.getString("FKCOLUMN_NAME"));
+
+      assertTrue(rs.getString("FK_NAME").startsWith("people"));
+
+      TestUtil.dropTable(con1, "users");
+      TestUtil.dropTable(con1, "people");
+      TestUtil.dropTable(con1, "policy");
+    }
+  }
+
+  @Test
+  void numericPrecision() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
     ResultSet rs = dbmd.getColumns(null, "public", "precision_test", "%");
@@ -566,9 +745,8 @@ public class DatabaseMetaDataTest {
     assertFalse(rs.next(), "It should have a single column");
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void columns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void columns() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     String [] metadataColumns = {"TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME",
                                  "DATA_TYPE", "TYPE_NAME", "COLUMN_SIZE", "BUFFER_LENGTH",
@@ -588,9 +766,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void droppedColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void droppedColumns() throws SQLException {
     if (!TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_4)) {
       return;
     }
@@ -601,78 +778,86 @@ public class DatabaseMetaDataTest {
     stmt.close();
 
     DatabaseMetaData dbmd = con.getMetaData();
-    ResultSet rs = dbmd.getColumns(null, null, "metadatatest", null);
+    try (ResultSet rs = dbmd.getColumns(null, null, "metadatatest", null)) {
 
-    assertTrue(rs.next());
-    assertEquals("id", rs.getString("COLUMN_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertTrue(rs.next());
+      assertEquals("id", rs.getString("COLUMN_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
 
-    assertTrue(rs.next());
-    assertEquals("updated", rs.getString("COLUMN_NAME"));
-    assertEquals(2, rs.getInt("ORDINAL_POSITION"));
+      assertTrue(rs.next());
+      assertEquals("updated", rs.getString("COLUMN_NAME"));
+      assertEquals(2, rs.getInt("ORDINAL_POSITION"));
 
-    assertTrue(rs.next());
-    assertEquals("quest", rs.getString("COLUMN_NAME"));
-    assertEquals(3, rs.getInt("ORDINAL_POSITION"));
+      assertTrue(rs.next());
+      assertEquals("quest", rs.getString("COLUMN_NAME"));
+      assertEquals(3, rs.getInt("ORDINAL_POSITION"));
+    }
 
-    rs.close();
-
-    rs = dbmd.getColumns(null, null, "metadatatest", "quest");
-    assertTrue(rs.next());
-    assertEquals("quest", rs.getString("COLUMN_NAME"));
-    assertEquals(3, rs.getInt("ORDINAL_POSITION"));
-    assertFalse(rs.next());
-    rs.close();
+    try (ResultSet rs = dbmd.getColumns(null, null, "metadatatest", "quest")) {
+      assertTrue(rs.next());
+      assertEquals("quest", rs.getString("COLUMN_NAME"));
+      assertEquals(3, rs.getInt("ORDINAL_POSITION"));
+      assertFalse(rs.next());
+    }
 
     /* getFunctionColumns also has to be aware of dropped columns
        add this in here to make sure it can deal with them
      */
-    rs = dbmd.getFunctionColumns(null, null, "f4", null);
-    assertTrue(rs.next());
+    try (ResultSet rs = dbmd.getFunctionColumns(null, null, "f4", null)) {
+      assertTrue(rs.next());
 
-    assertTrue(rs.next());
-    assertEquals("id", rs.getString(4));
+      assertTrue(rs.next());
+      assertEquals("id", rs.getString(4));
 
-    assertTrue(rs.next());
-    assertEquals("updated", rs.getString(4));
-
-    rs.close();
-  }
-
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void serialColumns(BinaryMode binaryMode) throws SQLException {
-    DatabaseMetaData dbmd = con.getMetaData();
-    ResultSet rs = dbmd.getColumns(null, null, "sercoltest", null);
-    int rownum = 0;
-    while (rs.next()) {
-      assertEquals("sercoltest", rs.getString("TABLE_NAME"));
-      assertEquals(rownum + 1, rs.getInt("ORDINAL_POSITION"));
-      if (rownum == 0) {
-        assertEquals("int4", rs.getString("TYPE_NAME"));
-
-      } else if (rownum == 1) {
-        assertEquals("serial", rs.getString("TYPE_NAME"));
-        assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
-      } else if (rownum == 2) {
-        assertEquals("bigserial", rs.getString("TYPE_NAME"));
-        assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
-      }
-
-      rownum++;
+      assertTrue(rs.next());
+      assertEquals("updated", rs.getString(4));
     }
-    assertEquals(3, rownum);
-    rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void columnPrivileges(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void testGetFunctionColumnsBadCatalog() throws SQLException {
+    DatabaseMetaData dbmd = con.getMetaData();
+    try (ResultSet rs = dbmd.getColumns("nonsensecatalog", null, "sercoltest", null)) {
+      assertFalse(rs.next());
+    }
+  }
+
+  @Test
+  void serialColumns() throws SQLException {
+    DatabaseMetaData dbmd = con.getMetaData();
+    try (ResultSet rs = dbmd.getColumns(null, null, "sercoltest", null)) {
+      int rownum = 0;
+      while (rs.next()) {
+        assertEquals("sercoltest", rs.getString("TABLE_NAME"));
+        assertEquals(rownum + 1, rs.getInt("ORDINAL_POSITION"));
+        if (rownum == 0) {
+          assertEquals("int4", rs.getString("TYPE_NAME"));
+
+        } else if (rownum == 1) {
+          assertEquals("serial", rs.getString("TYPE_NAME"));
+          assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
+        } else if (rownum == 2) {
+          assertEquals("bigserial", rs.getString("TYPE_NAME"));
+          assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
+        }
+
+        rownum++;
+      }
+      assertEquals(3, rownum);
+    }
+  }
+
+  @Test
+  void columnPrivileges() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
-    ResultSet rs = dbmd.getColumnPrivileges(null, null, "pg_statistic", null);
-    rs.close();
+    try (ResultSet rs = dbmd.getColumnPrivileges(null, null, "pg_statistic", null)) {
+      assertTrue(rs.next());
+    }
+    try (ResultSet rs = dbmd.getColumnPrivileges("nonsensecatalog", null, "pg_statistic", null)) {
+      assertFalse(rs.next());
+    }
   }
 
   /*
@@ -700,22 +885,19 @@ public class DatabaseMetaDataTest {
                 + relationName + "  for " + TestUtil.getUser());
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void tablePrivileges(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void tablePrivileges() throws SQLException {
     relationPrivilegesHelper("metadatatest");
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void viewPrivileges(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void viewPrivileges() throws SQLException {
     relationPrivilegesHelper("viewtest");
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void materializedViewPrivileges(BinaryMode binaryMode) throws SQLException {
-    Assumptions.assumeTrue(TestUtil.haveMinimumServerVersion(con, ServerVersion.v9_3));
+  @Test
+  void materializedViewPrivileges() throws SQLException {
+    assumeTrue(TestUtil.haveMinimumServerVersion(con, ServerVersion.v9_3));
     TestUtil.createMaterializedView(con, "matviewtest", "SELECT id, quest FROM metadatatest");
     try {
       relationPrivilegesHelper("matviewtest");
@@ -724,9 +906,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void noTablePrivileges(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void noTablePrivileges() throws SQLException {
     Statement stmt = con.createStatement();
     stmt.execute("REVOKE ALL ON metadatatest FROM PUBLIC");
     stmt.execute("REVOKE ALL ON metadatatest FROM " + TestUtil.getUser());
@@ -735,9 +916,8 @@ public class DatabaseMetaDataTest {
     assertFalse(rs.next());
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void primaryKeys(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void primaryKeys() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
@@ -745,9 +925,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void indexInfo(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void indexInfo() throws SQLException {
     Statement stmt = con.createStatement();
     stmt.execute("create index idx_id on metadatatest (id)");
     stmt.execute("create index idx_func_single on metadatatest (upper(colour))");
@@ -757,80 +936,98 @@ public class DatabaseMetaDataTest {
 
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
-    ResultSet rs = dbmd.getIndexInfo(null, null, "metadatatest", false, false);
+    try (ResultSet rs = dbmd.getIndexInfo(null, null, "metadatatest", false, false)) {
 
-    assertTrue(rs.next());
-    assertEquals("idx_un_id", rs.getString("INDEX_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("id", rs.getString("COLUMN_NAME"));
-    assertFalse(rs.getBoolean("NON_UNIQUE"));
+      assertTrue(rs.next());
+      assertEquals("idx_un_id", rs.getString("INDEX_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("id", rs.getString("COLUMN_NAME"));
+      assertFalse(rs.getBoolean("NON_UNIQUE"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_func_mixed", rs.getString("INDEX_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("colour", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.next());
+      assertEquals("idx_func_mixed", rs.getString("INDEX_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("colour", rs.getString("COLUMN_NAME"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_func_mixed", rs.getString("INDEX_NAME"));
-    assertEquals(2, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("upper(quest)", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.next());
+      assertEquals("idx_func_mixed", rs.getString("INDEX_NAME"));
+      assertEquals(2, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("upper(quest)", rs.getString("COLUMN_NAME"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_func_multi", rs.getString("INDEX_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("upper(colour)", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.next());
+      assertEquals("idx_func_multi", rs.getString("INDEX_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("upper(colour)", rs.getString("COLUMN_NAME"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_func_multi", rs.getString("INDEX_NAME"));
-    assertEquals(2, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("upper(quest)", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.next());
+      assertEquals("idx_func_multi", rs.getString("INDEX_NAME"));
+      assertEquals(2, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("upper(quest)", rs.getString("COLUMN_NAME"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_func_single", rs.getString("INDEX_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("upper(colour)", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.next());
+      assertEquals("idx_func_single", rs.getString("INDEX_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("upper(colour)", rs.getString("COLUMN_NAME"));
 
-    assertTrue(rs.next());
-    assertEquals("idx_id", rs.getString("INDEX_NAME"));
-    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
-    assertEquals("id", rs.getString("COLUMN_NAME"));
-    assertTrue(rs.getBoolean("NON_UNIQUE"));
+      assertTrue(rs.next());
+      assertEquals("idx_id", rs.getString("INDEX_NAME"));
+      assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+      assertEquals("id", rs.getString("COLUMN_NAME"));
+      assertTrue(rs.getBoolean("NON_UNIQUE"));
 
-    assertFalse(rs.next());
+      assertFalse(rs.next());
 
-    rs.close();
+    }
   }
 
   /**
    * Order defined at
    * https://docs.oracle.com/javase/8/docs/api/java/sql/DatabaseMetaData.html#getIndexInfo-java.lang.String-java.lang.String-java.lang.String-boolean-boolean-
    */
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void indexInfoColumnOrder(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void indexInfoColumnOrder() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
-    ResultSet rs = dbmd.getIndexInfo(null, null, "metadatatest", false, false);
-    assertEquals(1, rs.findColumn("TABLE_CAT"));
-    assertEquals(2, rs.findColumn("TABLE_SCHEM"));
-    assertEquals(3, rs.findColumn("TABLE_NAME"));
-    assertEquals(4, rs.findColumn("NON_UNIQUE"));
-    assertEquals(5, rs.findColumn("INDEX_QUALIFIER"));
-    assertEquals(6, rs.findColumn("INDEX_NAME"));
-    assertEquals(7, rs.findColumn("TYPE"));
-    assertEquals(8, rs.findColumn("ORDINAL_POSITION"));
-    assertEquals(9, rs.findColumn("COLUMN_NAME"));
-    assertEquals(10, rs.findColumn("ASC_OR_DESC"));
-    assertEquals(11, rs.findColumn("CARDINALITY"));
-    assertEquals(12, rs.findColumn("PAGES"));
-    assertEquals(13, rs.findColumn("FILTER_CONDITION"));
-
-    rs.close();
+    /*
+    two tests here
+    first is that we should not return any reults for a nonsensecatalog
+    second is ordering of fields
+     */
+    try (ResultSet rs = dbmd.getIndexInfo("nonsensecatalog", null, "metadatatest", false, false)) {
+      assertFalse(rs.next());
+      assertEquals(1, rs.findColumn("TABLE_CAT"));
+      assertEquals(2, rs.findColumn("TABLE_SCHEM"));
+      assertEquals(3, rs.findColumn("TABLE_NAME"));
+      assertEquals(4, rs.findColumn("NON_UNIQUE"));
+      assertEquals(5, rs.findColumn("INDEX_QUALIFIER"));
+      assertEquals(6, rs.findColumn("INDEX_NAME"));
+      assertEquals(7, rs.findColumn("TYPE"));
+      assertEquals(8, rs.findColumn("ORDINAL_POSITION"));
+      assertEquals(9, rs.findColumn("COLUMN_NAME"));
+      assertEquals(10, rs.findColumn("ASC_OR_DESC"));
+      assertEquals(11, rs.findColumn("CARDINALITY"));
+      assertEquals(12, rs.findColumn("PAGES"));
+      assertEquals(13, rs.findColumn("FILTER_CONDITION"));
+    }
+    try (ResultSet rs = dbmd.getIndexInfo(null, null, "metadatatest", false, false)) {
+      assertEquals(1, rs.findColumn("TABLE_CAT"));
+      assertEquals(2, rs.findColumn("TABLE_SCHEM"));
+      assertEquals(3, rs.findColumn("TABLE_NAME"));
+      assertEquals(4, rs.findColumn("NON_UNIQUE"));
+      assertEquals(5, rs.findColumn("INDEX_QUALIFIER"));
+      assertEquals(6, rs.findColumn("INDEX_NAME"));
+      assertEquals(7, rs.findColumn("TYPE"));
+      assertEquals(8, rs.findColumn("ORDINAL_POSITION"));
+      assertEquals(9, rs.findColumn("COLUMN_NAME"));
+      assertEquals(10, rs.findColumn("ASC_OR_DESC"));
+      assertEquals(11, rs.findColumn("CARDINALITY"));
+      assertEquals(12, rs.findColumn("PAGES"));
+      assertEquals(13, rs.findColumn("FILTER_CONDITION"));
+    }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void indexInfoColumnCase(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void indexInfoColumnCase() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
 
@@ -847,11 +1044,17 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void notNullDomainColumn(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void notNullDomainColumn_whenCatalogAndSchemaAndColumnNameArgsEmpty_expectNoResults() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getColumns("", "", "domaintable", "");
+    assertFalse(rs.next());
+  }
+
+  @Test
+  void notNullDomainColumn() throws SQLException {
+    DatabaseMetaData dbmd = con.getMetaData();
+    ResultSet rs = dbmd.getColumns(null, null, "domaintable", null);
     assertTrue(rs.next());
     assertEquals("id", rs.getString("COLUMN_NAME"));
     assertEquals("NO", rs.getString("IS_NULLABLE"));
@@ -860,11 +1063,17 @@ public class DatabaseMetaDataTest {
     assertFalse(rs.next());
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void domainColumnSize(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void domainColumnSize_whenCatalogAndSchemaAndColumnNameArgsEmpty_expectNoResults() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getColumns("", "", "domaintable", "");
+    assertFalse(rs.next());
+  }
+
+  @Test
+  void domainColumnSize() throws SQLException {
+    DatabaseMetaData dbmd = con.getMetaData();
+    ResultSet rs = dbmd.getColumns(null, null, "domaintable", null);
     assertTrue(rs.next());
     assertEquals("id", rs.getString("COLUMN_NAME"));
     assertEquals(10, rs.getInt("COLUMN_SIZE"));
@@ -878,9 +1087,8 @@ public class DatabaseMetaDataTest {
 
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void ascDescIndexInfo(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void ascDescIndexInfo() throws SQLException {
     if (!TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_3)) {
       return;
     }
@@ -903,9 +1111,8 @@ public class DatabaseMetaDataTest {
     assertEquals("D", rs.getString("ASC_OR_DESC"));
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void partialIndexInfo(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void partialIndexInfo() throws SQLException {
     Statement stmt = con.createStatement();
     stmt.execute("create index idx_p_name_id on metadatatest (name) where id > 5");
     stmt.close();
@@ -923,9 +1130,27 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void tableTypes(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void remarkIndexInfo() throws SQLException {
+    Statement stmt = con.createStatement();
+    stmt.execute("create index idx_name on metadatatest (name)");
+    stmt.execute("comment on index idx_name is 'index_comment'");
+    stmt.close();
+
+    DatabaseMetaData dbmd = con.getMetaData();
+    ResultSet rs = dbmd.getIndexInfo(null, null, "metadatatest", false, false);
+
+    assertTrue(rs.next());
+    assertEquals("idx_name", rs.getString("INDEX_NAME"));
+    assertEquals(1, rs.getInt("ORDINAL_POSITION"));
+    assertEquals("name", rs.getString("COLUMN_NAME"));
+    assertEquals("index_comment", rs.getString("REMARKS"));
+
+    rs.close();
+  }
+
+  @Test
+  void tableTypes() throws SQLException {
     final List<String> expectedTableTypes = new ArrayList<>(Arrays.asList("FOREIGN TABLE", "INDEX", "PARTITIONED INDEX",
         "MATERIALIZED VIEW", "PARTITIONED TABLE", "SEQUENCE", "SYSTEM INDEX", "SYSTEM TABLE", "SYSTEM TOAST INDEX",
         "SYSTEM TOAST TABLE", "SYSTEM VIEW", "TABLE", "TEMPORARY INDEX", "TEMPORARY SEQUENCE", "TEMPORARY TABLE",
@@ -948,9 +1173,8 @@ public class DatabaseMetaDataTest {
     assertEquals(foundTableTypes, expectedTableTypes, "The table types received from DatabaseMetaData should match the 18 expected types");
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void funcWithoutNames(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void funcWithoutNames() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
     ResultSet rs = dbmd.getProcedureColumns(null, null, "f1", null);
@@ -974,9 +1198,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void funcWithNames(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void funcWithNames() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getProcedureColumns(null, null, "f2", null);
 
@@ -993,9 +1216,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void funcWithDirection(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void funcWithDirection() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getProcedureColumns(null, null, "f3", null);
 
@@ -1017,9 +1239,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void funcReturningComposite(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void funcReturningComposite() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getProcedureColumns(null, null, "f4", null);
 
@@ -1057,9 +1278,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void funcReturningTable(BinaryMode binaryMode) throws Exception {
+  @Test
+  void funcReturningTable() throws Exception {
     if (!TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_4)) {
       return;
     }
@@ -1077,9 +1297,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void versionColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void versionColumns() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
@@ -1087,20 +1306,23 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void bestRowIdentifier(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void bestRowIdentifier() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
-    ResultSet rs =
-        dbmd.getBestRowIdentifier(null, null, "pg_type", DatabaseMetaData.bestRowSession, false);
-    rs.close();
+    try (ResultSet rs =
+             dbmd.getBestRowIdentifier(null, null, "bestrowid", DatabaseMetaData.bestRowSession, false)) {
+      assertTrue(rs.next());
+    }
+    try (ResultSet rs =
+             dbmd.getBestRowIdentifier("nonsensecatalog", null, "bestrowid", DatabaseMetaData.bestRowSession, false)) {
+      assertFalse(rs.next());
+    }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void procedures(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void procedures() throws SQLException {
     // At the moment just test that no exceptions are thrown KJ
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
@@ -1108,9 +1330,8 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void catalogs(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void catalogs() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     try (ResultSet rs = dbmd.getCatalogs()) {
       List<String> catalogs = new ArrayList<>();
@@ -1131,9 +1352,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void schemas(BinaryMode binaryMode) throws Exception {
+  @Test
+  void schemas() throws Exception {
     DatabaseMetaData dbmd = con.getMetaData();
     assertNotNull(dbmd);
 
@@ -1160,21 +1380,22 @@ public class DatabaseMetaDataTest {
     assertFalse(foundEmpty);
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void escaping(BinaryMode binaryMode) throws SQLException {
+  @Test
+  @EnabledForServerVersionRange(gte = "9.2")
+  void escaping() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getTables(null, null, "a'", new String[]{"TABLE"});
     assertTrue(rs.next());
     rs = dbmd.getTables(null, null, "a\\\\", new String[]{"TABLE"});
     assertTrue(rs.next());
+    // PostgreSQL 9.1 fails LIKE pattern must not end with escape character even though
+    // we pass the pattern as a bind variable, so it should not be a subject to escaping
     rs = dbmd.getTables(null, null, "a\\", new String[]{"TABLE"});
     assertFalse(rs.next());
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void searchStringEscape(BinaryMode binaryMode) throws Exception {
+  @Test
+  void searchStringEscape() throws Exception {
     DatabaseMetaData dbmd = con.getMetaData();
     String pattern = dbmd.getSearchStringEscape() + "_";
     PreparedStatement pstmt = con.prepareStatement("SELECT 'a' LIKE ?, '_' LIKE ?");
@@ -1188,9 +1409,8 @@ public class DatabaseMetaDataTest {
     pstmt.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getUDTQualified(BinaryMode binaryMode) throws Exception {
+  @Test
+  void getUDTQualified() throws Exception {
     Statement stmt = null;
     try {
       stmt = con.createStatement();
@@ -1207,18 +1427,18 @@ public class DatabaseMetaDataTest {
       int dataType;
       int baseType;
 
-      cat = rs.getString("type_cat");
-      schema = rs.getString("type_schem");
-      typeName = rs.getString("type_name");
-      className = rs.getString("class_name");
-      dataType = rs.getInt("data_type");
-      remarks = rs.getString("remarks");
-      baseType = rs.getInt("base_type");
+      cat = rs.getString("TYPE_CAT");
+      schema = rs.getString("TYPE_SCHEM");
+      typeName = rs.getString("TYPE_NAME");
+      className = rs.getString("CLASS_NAME");
+      dataType = rs.getInt("DATA_TYPE");
+      remarks = rs.getString("REMARKS");
+      baseType = rs.getInt("BASE_TYPE");
       assertEquals("testint8", typeName, "type name ");
       assertEquals("jdbc", schema, "schema name ");
 
       // now test to see if the fully qualified stuff works as planned
-      rs = dbmd.getUDTs("catalog", "public", "catalog.jdbc.testint8", null);
+      rs = dbmd.getUDTs(TestUtil.getDatabase(), "public", "catalog.jdbc.testint8", null);
       assertTrue(rs.next());
       cat = rs.getString("type_cat");
       schema = rs.getString("type_schem");
@@ -1240,12 +1460,10 @@ public class DatabaseMetaDataTest {
       } catch (Exception ex) {
       }
     }
-
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getUDT1(BinaryMode binaryMode) throws Exception {
+  @Test
+  void getUDT1() throws Exception {
     try {
       Statement stmt = con.createStatement();
       stmt.execute("create domain testint8 as int8");
@@ -1275,9 +1493,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getUDT2(BinaryMode binaryMode) throws Exception {
+  @Test
+  void getUDT2() throws Exception {
     try {
       Statement stmt = con.createStatement();
       stmt.execute("create domain testint8 as int8");
@@ -1308,9 +1525,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getUDT3(BinaryMode binaryMode) throws Exception {
+  @Test
+  void getUDT3() throws Exception {
     try {
       Statement stmt = con.createStatement();
       stmt.execute("create domain testint8 as int8");
@@ -1340,9 +1556,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getUDT4(BinaryMode binaryMode) throws Exception {
+  @Test
+  void getUDT4() throws Exception {
     try {
       Statement stmt = con.createStatement();
       stmt.execute("create type testint8 as (i int8)");
@@ -1370,9 +1585,33 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void types(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void getUDT5() throws Exception {
+    try {
+      Statement stmt = con.createStatement();
+      stmt.execute("create type testint8 as (i int8)");
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getUDTs("nonsensecatalog", null, "testint8", null);
+      assertFalse(rs.next());
+
+      assertEquals(1, rs.findColumn("type_cat"));
+      assertEquals(2, rs.findColumn("type_schem"));
+      assertEquals(3, rs.findColumn("type_name"));
+      assertEquals(4, rs.findColumn("class_name"));
+      assertEquals(5, rs.findColumn("data_type"));
+      assertEquals(6, rs.findColumn("remarks"));
+      assertEquals(7, rs.findColumn("base_type"));
+    } finally {
+      try {
+        Statement stmt = con.createStatement();
+        stmt.execute("drop type testint8");
+      } catch (Exception ex) {
+      }
+    }
+  }
+
+  @Test
+  void types() throws SQLException {
     // https://www.postgresql.org/docs/8.2/static/datatype.html
     List<String> stringTypeList = new ArrayList<>();
     stringTypeList.addAll(Arrays.asList("bit",
@@ -1432,9 +1671,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void typeInfoSigned(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void typeInfoSigned() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getTypeInfo();
     while (rs.next()) {
@@ -1448,9 +1686,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void typeInfoQuoting(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void typeInfoQuoting() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getTypeInfo();
     while (rs.next()) {
@@ -1463,11 +1700,17 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void informationAboutArrayTypes(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void informationAboutArrayTypes_whenCatalogSchemaColumnNamePatternArgsEmpty_expectNoResults() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     ResultSet rs = dbmd.getColumns("", "", "arraytable", "");
+    assertFalse(rs.next());
+  }
+
+  @Test
+  void informationAboutArrayTypes() throws SQLException {
+    DatabaseMetaData dbmd = con.getMetaData();
+    ResultSet rs = dbmd.getColumns(null, null, "arraytable", null);
     assertTrue(rs.next());
     assertEquals("a", rs.getString("COLUMN_NAME"));
     assertEquals(5, rs.getInt("COLUMN_SIZE"));
@@ -1478,13 +1721,22 @@ public class DatabaseMetaDataTest {
     assertFalse(rs.next());
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void primaryKeysWithIncludeColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void primaryKeysWithIncludeColumns_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws SQLException {
     String tableName = "pk_include_column";
     if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
       DatabaseMetaData dbmd = con.getMetaData();
       ResultSet rs = dbmd.getPrimaryKeys("", "", tableName);
+      assertFalse(rs.next());
+    }
+  }
+
+  @Test
+  void primaryKeysWithIncludeColumns() throws SQLException {
+    String tableName = "pk_include_column";
+    if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
+      DatabaseMetaData dbmd = con.getMetaData();
+      ResultSet rs = dbmd.getPrimaryKeys(null, null, tableName);
 
       // getPrimaryKeys should return only the key columns and not the included column
       assertTrue(rs.next());
@@ -1498,97 +1750,128 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void partitionedTablesIndex(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void partitionedTablesIndex_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws SQLException {
     if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
-      Statement stmt = null;
-      try {
-        stmt = con.createStatement();
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists measurement");
         stmt.execute(
             "CREATE TABLE measurement (logdate date not null primary key,peaktemp int,unitsales int ) PARTITION BY RANGE (logdate);");
         DatabaseMetaData dbmd = con.getMetaData();
         ResultSet rs = dbmd.getPrimaryKeys("", "", "measurement");
+        assertFalse(rs.next());
+
+        stmt.execute("drop table if exists measurement");
+      }
+    }
+  }
+
+  @Test
+  void partitionedTablesIndex() throws SQLException {
+    if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists measurement");
+        stmt.execute(
+            "CREATE TABLE measurement (logdate date not null primary key,peaktemp int,unitsales int ) PARTITION BY RANGE (logdate);");
+        DatabaseMetaData dbmd = con.getMetaData();
+        ResultSet rs = dbmd.getPrimaryKeys(null, null, "measurement");
         assertTrue(rs.next());
         assertEquals("measurement_pkey", rs.getString(6));
 
-      } finally {
-        if (stmt != null) {
-          stmt.execute("drop table if exists measurement");
-          stmt.close();
-        }
+        stmt.execute("drop table if exists measurement");
       }
     }
-
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void partitionedTables(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void partitionedTables_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws SQLException {
     if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
-      Statement stmt = null;
-      try {
-        stmt = con.createStatement();
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists measurement");
         stmt.execute(
             "CREATE TABLE measurement (logdate date not null primary key,peaktemp int,unitsales int ) PARTITION BY RANGE (logdate);");
         DatabaseMetaData dbmd = con.getMetaData();
         ResultSet rs = dbmd.getTables("", "", "measurement", new String[]{"PARTITIONED TABLE"});
-        assertTrue(rs.next());
-        assertEquals("measurement", rs.getString("table_name"));
+        assertFalse(rs.next());
         rs.close();
         rs = dbmd.getPrimaryKeys("", "", "measurement");
-        assertTrue(rs.next());
-        assertEquals("measurement_pkey", rs.getString(6));
+        assertFalse(rs.next());
 
-      } finally {
-        if (stmt != null) {
-          stmt.execute("drop table if exists measurement");
-          stmt.close();
-        }
+        stmt.execute("drop table if exists measurement");
       }
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void identityColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void partitionedTables() throws SQLException {
+    if (TestUtil.haveMinimumServerVersion(con, ServerVersion.v11)) {
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists measurement");
+        stmt.execute(
+            "CREATE TABLE measurement (logdate date not null primary key,peaktemp int,unitsales int ) PARTITION BY RANGE (logdate);");
+        DatabaseMetaData dbmd = con.getMetaData();
+        ResultSet rs = dbmd.getTables(null, null, "measurement", new String[]{"PARTITIONED TABLE"});
+        assertTrue(rs.next());
+        assertEquals("measurement", rs.getString("table_name"));
+        rs.close();
+        rs = dbmd.getPrimaryKeys(null, null, "measurement");
+        assertTrue(rs.next());
+        assertEquals("measurement_pkey", rs.getString(6));
+
+        stmt.execute("drop table if exists measurement");
+      }
+    }
+  }
+
+  @Test
+  void identityColumns_whenCatalogAndSchemaArgsEmpty_expectNoResults() throws SQLException {
     if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v10) ) {
-      Statement stmt = null;
-      try {
-        stmt = con.createStatement();
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists test_new");
         stmt.execute("CREATE TABLE test_new ("
             + "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,"
             + "payload text)");
         DatabaseMetaData dbmd = con.getMetaData();
         ResultSet rs = dbmd.getColumns("", "", "test_new", "id");
-        assertTrue(rs.next());
-        assertEquals("id", rs.getString("COLUMN_NAME"));
-        assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
+        assertFalse(rs.next());
 
-      } finally {
-        if ( stmt != null ) {
-          stmt.execute("drop table test_new");
-          stmt.close();
-        }
+        stmt.execute("drop table test_new");
       }
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void generatedColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void identityColumns() throws SQLException {
+    if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v10) ) {
+      try (Statement stmt = con.createStatement()) {
+        stmt.execute("drop table if exists test_new");
+        stmt.execute("CREATE TABLE test_new ("
+            + "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,"
+            + "payload text)");
+        DatabaseMetaData dbmd = con.getMetaData();
+        ResultSet rs = dbmd.getColumns(null, null, "test_new", "id");
+        assertTrue(rs.next());
+        assertEquals("id", rs.getString("COLUMN_NAME"));
+        assertTrue(rs.getBoolean("IS_AUTOINCREMENT"));
+
+        stmt.execute("drop table test_new");
+      }
+    }
+  }
+
+  @Test
+  void generatedColumns() throws SQLException {
     if ( TestUtil.haveMinimumServerVersion(con, ServerVersion.v12) ) {
       DatabaseMetaData dbmd = con.getMetaData();
-      ResultSet rs = dbmd.getColumns("", "", "employee", "gross_pay");
+      ResultSet rs = dbmd.getColumns(null, null, "employee", "gross_pay");
       assertTrue(rs.next());
       assertEquals("gross_pay", rs.getString("COLUMN_NAME"));
       assertTrue(rs.getBoolean("IS_GENERATEDCOLUMN"));
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void getSQLKeywords(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void getSQLKeywords() throws SQLException {
     DatabaseMetaData dbmd = con.getMetaData();
     String keywords = dbmd.getSQLKeywords();
 
@@ -1657,9 +1940,8 @@ public class DatabaseMetaDataTest {
     }
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void functionColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void functionColumns() throws SQLException {
     if (!TestUtil.haveMinimumServerVersion(con, ServerVersion.v8_4)) {
       return;
     }
@@ -1688,7 +1970,7 @@ public class DatabaseMetaDataTest {
     assertEquals("SPECIFIC_NAME", rsmd.getColumnName(17));
 
     assertTrue(rs.next());
-    assertNull(rs.getString(1));
+    assertNotNull(rs.getString(1));
     assertEquals("public", rs.getString(2));
     assertEquals("f1", rs.getString(3));
     assertEquals("returnValue", rs.getString(4));
@@ -1698,7 +1980,7 @@ public class DatabaseMetaDataTest {
     assertEquals(0, rs.getInt(15));
 
     assertTrue(rs.next());
-    assertNull(rs.getString(1));
+    assertNotNull(rs.getString(1));
     assertEquals("public", rs.getString(2));
     assertEquals("f1", rs.getString(3));
     assertEquals("$1", rs.getString(4));
@@ -1708,7 +1990,7 @@ public class DatabaseMetaDataTest {
     assertEquals(1, rs.getInt(15));
 
     assertTrue(rs.next());
-    assertNull(rs.getString(1));
+    assertNotNull(rs.getString(1));
     assertEquals("public", rs.getString(2));
     assertEquals("f1", rs.getString(3));
     assertEquals("$2", rs.getString(4));
@@ -1722,10 +2004,9 @@ public class DatabaseMetaDataTest {
     rs.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void smallSerialColumns(BinaryMode binaryMode) throws SQLException {
-    Assumptions.assumeTrue(TestUtil.haveMinimumServerVersion(con, ServerVersion.v9_2));
+  @Test
+  void smallSerialColumns() throws SQLException {
+    assumeTrue(TestUtil.haveMinimumServerVersion(con, ServerVersion.v9_2));
     TestUtil.createTable(con, "smallserial_test", "a smallserial");
 
     DatabaseMetaData dbmd = con.getMetaData();
@@ -1743,9 +2024,8 @@ public class DatabaseMetaDataTest {
     TestUtil.dropTable(con, "smallserial_test");
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void smallSerialSequenceLikeColumns(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void smallSerialSequenceLikeColumns() throws SQLException {
     Statement stmt = con.createStatement();
     // This is the equivalent of the smallserial, not the actual smallserial
     stmt.execute("CREATE SEQUENCE smallserial_test_a_seq;\n"
@@ -1775,9 +2055,8 @@ public class DatabaseMetaDataTest {
     stmt.close();
   }
 
-  @MethodSource("data")
-  @ParameterizedTest(name = "binary = {0}")
-  void upperCaseMetaDataLabels(BinaryMode binaryMode) throws SQLException {
+  @Test
+  void upperCaseMetaDataLabels() throws SQLException {
     ResultSet rs = con.getMetaData().getTables(null, null, null, null);
     ResultSetMetaData rsmd = rs.getMetaData();
 
