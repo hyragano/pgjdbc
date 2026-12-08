@@ -423,6 +423,27 @@ and autocommit is `false` the driver will set the transaction to readonly by sen
 When set to `always` and `readOnly` is set to `true` the session will be set to READ ONLY if autoCommit is `true`.
 If autocommit is `false` the driver will set the transaction to read only by sending `BEGIN READ ONLY`.
 The default the value is `transaction`
+Every value of `readOnlyMode` keeps working through a connection pooler in transaction pooling mode, which is not
+the case for the session isolation level, see `transactionIsolationMode`.
+
+* **`transactionIsolationMode (`*String*`)`** *Default `session`*\
+One of `session`, `transaction`, or `always`.  Controls how the driver applies the transaction isolation level
+set with `Connection.setTransactionIsolation(int)`.
+When set to `session` the level is set for the session.  A connection pooler in transaction pooling mode,
+such as PgBouncer, can then serve the session from a server connection that never got that setting, and a
+transaction may run at another level than the one the application set.
+When set to `transaction` the driver sends the level with the `BEGIN` of every transaction it opens, for example
+`BEGIN ISOLATION LEVEL SERIALIZABLE`, and leaves the session alone.  The level belongs to the transaction, so it
+survives the pooler.  In this mode the level does not apply to statements executed in autocommit mode: they run at
+the server's `default_transaction_isolation`.  To set that level for a connection, pass
+`options=-c default_transaction_isolation=...`.
+When set to `always` the driver does both, so the level applies to statements executed in autocommit mode as well,
+while a transaction still carries it.
+Until `setTransactionIsolation` is called, transactions run at `default_transaction_isolation`.
+With `readOnly` set to `true` and autocommit `false`, a transaction begins with
+`BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY`.
+The default value is `session`
+  Since: 42.7.16
 
 * **`disableColumnSanitiser (`*boolean*`)`** *Default `off`*\
 Setting this to `true` disables column name sanitiser. The sanitiser folds columns in the ResultSet to lowercase.

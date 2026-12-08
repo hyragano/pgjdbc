@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -24,6 +25,7 @@ import org.postgresql.test.TestUtil;
 import org.postgresql.test.annotations.tags.Xa;
 import org.postgresql.test.jdbc2.optional.BaseDataSourceTest;
 import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 import org.postgresql.xa.PGXADataSource;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -402,6 +404,78 @@ public class XADataSourceTest {
     } finally {
       xaRes.end(xid, XAResource.TMFAIL);
       xaRes.rollback(xid);
+    }
+  }
+
+  /**
+   * An XA branch has to run at the isolation level that the application set on the connection when
+   * {@code transactionIsolationMode} is {@code transaction} or {@code always}. {@code start()} opens
+   * the branch with a BEGIN of its own, which does not pass through the BEGIN that the driver sends
+   * before the first statement of a transaction and that carries the level. Both JDBC
+   * {@code autoCommit} settings are checked, because an XA branch does not depend on that flag.
+   */
+  @Test
+  void xaBranchRunsAtTransactionIsolationLevel() throws Exception {
+    String serverDefault;
+    try (Statement st = dbConn.createStatement();
+        ResultSet rs = st.executeQuery("show transaction_isolation")) {
+      rs.next();
+      serverDefault = rs.getString(1);
+    }
+
+    for (String mode : new String[]{"transaction", "always"}) {
+      for (boolean autoCommit : new boolean[]{true, false}) {
+        String caseName = "mode=" + mode + " autoCommit=" + autoCommit;
+        PGXADataSource ds = new PGXADataSource();
+        BaseDataSourceTest.setupDataSource(ds);
+        ds.setTransactionIsolationMode(mode);
+
+        // XAConnection is not AutoCloseable on Java 8, hence the explicit close
+        XAConnection xa = ds.getXAConnection();
+        try {
+          XAResource xaResource = xa.getXAResource();
+          Connection c = xa.getConnection();
+          c.setAutoCommit(autoCommit);
+
+          // Until the application sets a level, the branch runs at the server's default
+          Xid xid = new CustomXid(0xa1000050);
+          xaResource.start(xid, XAResource.TMNOFLAGS);
+          assertEquals(serverDefault, showTransactionIsolation(c), caseName);
+          xaResource.end(xid, XAResource.TMSUCCESS);
+          xaResource.rollback(xid);
+
+          c.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+          int levelBefore = c.getTransactionIsolation();
+          assertEquals(Connection.TRANSACTION_SERIALIZABLE, levelBefore, caseName);
+
+          xid = new CustomXid(0xa1000051);
+          xaResource.start(xid, XAResource.TMNOFLAGS);
+          assertEquals("serializable", showTransactionIsolation(c), caseName);
+          assertEquals(levelBefore, c.getTransactionIsolation(), caseName + ": across start()");
+
+          // Still refused inside an active branch
+          SQLException e = assertThrows(SQLException.class,
+              () -> c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED), caseName);
+          assertEquals(PSQLState.ACTIVE_SQL_TRANSACTION.getState(), e.getSQLState(), caseName);
+
+          xaResource.end(xid, XAResource.TMSUCCESS);
+          xaResource.prepare(xid);
+          assertEquals(levelBefore, c.getTransactionIsolation(), caseName + ": across prepare()");
+
+          xaResource.commit(xid, false);
+          assertEquals(levelBefore, c.getTransactionIsolation(), caseName + ": across commit()");
+        } finally {
+          xa.close();
+        }
+      }
+    }
+  }
+
+  private static String showTransactionIsolation(Connection c) throws SQLException {
+    try (Statement st = c.createStatement();
+        ResultSet rs = st.executeQuery("show transaction_isolation")) {
+      rs.next();
+      return rs.getString(1);
     }
   }
 

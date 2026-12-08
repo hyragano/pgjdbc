@@ -131,24 +131,6 @@ public interface QueryExecutor extends TypeTransferModeRegistry {
   int QUERY_READ_ONLY_HINT = 2048;
 
   /**
-   * Two flags indicating transaction isolation level
-   *
-   * <p>High/Low
-   * READ UNCOMMITTED - 0/0
-   * READ COMMITTED - 0/1
-   * REPEATABLE READ - 1/0
-   * SERIALIZABLE - 1/1
-   */
-  int QUERY_ISOLATION_LEVEL_HIGH = 4096;
-  int QUERY_ISOLATION_LEVEL_LOW = 8192;
-
-  /**
-   * Flag indicating that when beginning a transaction the isolation level should be set to it
-   */
-  int QUERY_ISOLATION_TRANSACTION_MODE = 16384;
-
-
-  /**
    * Execute a Query, passing results to a provided ResultHandler.
    *
    * @param query the query to execute; must be a query returned from calling
@@ -541,6 +523,45 @@ public interface QueryExecutor extends TypeTransferModeRegistry {
    * @return a ProtocolConnection.TRANSACTION_* constant.
    */
   TransactionState getTransactionState();
+
+  /**
+   * Sets the transaction isolation level for the transactions that this executor begins.
+   *
+   * <p>The level becomes a clause of the {@code BEGIN} statement, for example
+   * {@code BEGIN ISOLATION LEVEL SERIALIZABLE}. It then belongs to the transaction itself, so it is
+   * not lost when a connection pooler in transaction pooling mode serves the session from another
+   * server connection.</p>
+   *
+   * <p>The level is applied to every transaction that the driver opens: the one opened before the
+   * first statement outside autocommit, the one opened before a COPY operation or a fastpath call,
+   * and, through {@link #getBeginTransactionStatement()}, an XA branch. It is not applied to the
+   * implicit transaction of a statement that runs in autocommit mode.</p>
+   *
+   * <p>{@link java.sql.Connection#TRANSACTION_READ_UNCOMMITTED} is sent as requested. The server
+   * executes it as {@code READ COMMITTED}.</p>
+   *
+   * @param isolationLevel one of {@link java.sql.Connection#TRANSACTION_READ_UNCOMMITTED},
+   *        {@link java.sql.Connection#TRANSACTION_READ_COMMITTED},
+   *        {@link java.sql.Connection#TRANSACTION_REPEATABLE_READ} or
+   *        {@link java.sql.Connection#TRANSACTION_SERIALIZABLE}, or {@code null} to begin
+   *        transactions without an isolation level, so that the server's
+   *        {@code default_transaction_isolation} applies
+   * @throws IllegalArgumentException if {@code isolationLevel} is not one of the supported levels
+   */
+  void setTransactionIsolationLevel(@Nullable Integer isolationLevel);
+
+  /**
+   * Returns the statement that this executor sends to begin a transaction without the read only
+   * modifier, including the isolation level set through
+   * {@link #setTransactionIsolationLevel(Integer)} if there is one.
+   *
+   * <p>For a caller that begins a transaction with a statement of its own, and so does not go
+   * through the {@code BEGIN} that the executor sends. The XA resource needs it to open an XA
+   * branch at the connection's isolation level.</p>
+   *
+   * @return {@code BEGIN} or {@code BEGIN ISOLATION LEVEL ...}
+   */
+  String getBeginTransactionStatement();
 
   /**
    * Returns whether the server treats string-literals according to the SQL standard or if it uses

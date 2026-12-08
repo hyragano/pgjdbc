@@ -926,11 +926,12 @@ public enum PGProperty {
   TRANSACTION_ISOLATION_MODE(
       "transactionIsolationMode",
       "session",
-      "Controls the behavior when a transaction isolation level is set, one of 'transaction', or 'session' "
-          + "When 'transaction' setting isolation level will cause transactions to BEGIN ISOLATION LEVEL if autocommit is 'false'."
-          + "When 'session' setting isolation level will set it as the session characteristic.",
+      "Controls how the driver applies the transaction isolation level set with setTransactionIsolation: "
+          + "'session' sets it for the session, 'transaction' sends it with the BEGIN of each transaction "
+          + "the driver opens, 'always' does both. In 'transaction' mode the level does not apply to "
+          + "statements executed in autocommit mode",
       false,
-      new String[] {"transaction", "session"}),
+      new String[] {"session", "transaction", "always"}),
 
   /**
    * Specifies the length to return for types of unknown length.

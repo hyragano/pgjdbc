@@ -119,6 +119,7 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.util.ArrayDeque;
@@ -146,19 +147,29 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
   private static final Field[] NO_FIELDS = new Field[0];
 
-  private static final String BEGIN = "BEGIN";
+  /**
+   * The statement that begins a transaction, by {@link #isolationLevelIndex}: {@code BEGIN} naming
+   * no isolation level, so the server's {@code default_transaction_isolation} applies, followed by
+   * one for each level that {@link java.sql.Connection} defines.
+   */
+  private static final String[] BEGIN_STATEMENTS = {
+      "BEGIN",
+      "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+      "BEGIN ISOLATION LEVEL READ COMMITTED",
+      "BEGIN ISOLATION LEVEL REPEATABLE READ",
+      "BEGIN ISOLATION LEVEL SERIALIZABLE",
+  };
 
-  private static final String READ_ONLY = " READ ONLY";
-
-  private static final String ISOLATION_LEVEL = " ISOLATION LEVEL";
-
-  private static final String READ_UNCOMMITTED = " READ UNCOMMITTED";
-
-  private static final String READ_COMMITTED = " READ COMMITTED";
-
-  private static final String REPEATABLE_READ = " REPEATABLE READ";
-
-  private static final String SERIALIZABLE = " SERIALIZABLE";
+  private static SimpleQuery[] createBeginQueries(boolean readOnly) {
+    SimpleQuery[] queries = new SimpleQuery[BEGIN_STATEMENTS.length];
+    for (int i = 0; i < queries.length; i++) {
+      String sql = readOnly ? BEGIN_STATEMENTS[i] + " READ ONLY" : BEGIN_STATEMENTS[i];
+      queries[i] = new SimpleQuery(
+          new NativeQuery(sql, null, false, SqlCommand.BLANK),
+          null, false);
+    }
+    return queries;
+  }
 
   static {
     //canonicalize commonly seen strings to reduce memory and speed comparisons
@@ -807,7 +818,9 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
     beginFlags = updateQueryMode(beginFlags);
 
-    final SimpleQuery beginQuery = getBeginTransactionQuery(flags);
+    final SimpleQuery beginQuery = (flags & QueryExecutor.QUERY_READ_ONLY_HINT) == 0
+        ? beginTransactionQueries[isolationLevelIndex]
+        : beginReadOnlyTransactionQueries[isolationLevelIndex];
 
     sendOneQuery(beginQuery, SimpleQuery.NO_PARAMETERS, 0, 0, beginFlags);
 
@@ -838,41 +851,34 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     };
   }
 
-  private SimpleQuery getBeginTransactionQuery(int flags) {
-    if ((flags & QueryExecutor.QUERY_ISOLATION_TRANSACTION_MODE) == 0) {
-      if ((flags & QueryExecutor.QUERY_READ_ONLY_HINT) != 0) {
-        return beginReadOnlyTransactionQuery;
-      } else {
-        return beginTransactionQuery;
-      }
+  @Override
+  public void setTransactionIsolationLevel(@Nullable Integer isolationLevel) {
+    if (isolationLevel == null) {
+      isolationLevelIndex = 0;
+      return;
     }
-
-    String beginQueryString = BEGIN;
-
-    int isolationFlags = flags & (QUERY_ISOLATION_LEVEL_HIGH | QUERY_ISOLATION_LEVEL_LOW);
-    switch ((isolationFlags >> 12) & 3) {
+    switch (isolationLevel) {
+      case Connection.TRANSACTION_READ_UNCOMMITTED:
+        isolationLevelIndex = 1;
+        break;
+      case Connection.TRANSACTION_READ_COMMITTED:
+        isolationLevelIndex = 2;
+        break;
+      case Connection.TRANSACTION_REPEATABLE_READ:
+        isolationLevelIndex = 3;
+        break;
+      case Connection.TRANSACTION_SERIALIZABLE:
+        isolationLevelIndex = 4;
+        break;
       default:
-      case 0:
-        beginQueryString += ISOLATION_LEVEL + READ_UNCOMMITTED;
-        break;
-      case 1:
-        beginQueryString += ISOLATION_LEVEL + READ_COMMITTED;
-        break;
-      case 2:
-        beginQueryString += ISOLATION_LEVEL + REPEATABLE_READ;
-        break;
-      case 3:
-        beginQueryString += ISOLATION_LEVEL + SERIALIZABLE;
-        break;
+        throw new IllegalArgumentException(
+            GT.tr("Transaction isolation level {0} not supported.", isolationLevel));
     }
+  }
 
-    if ((flags & QueryExecutor.QUERY_READ_ONLY_HINT) != 0) {
-      beginQueryString += READ_ONLY;
-    }
-
-    return new SimpleQuery(
-        new NativeQuery(beginQueryString, new int[0], false, SqlCommand.BLANK),
-        null, false);
+  @Override
+  public String getBeginTransactionStatement() {
+    return BEGIN_STATEMENTS[isolationLevelIndex];
   }
 
   //
@@ -945,7 +951,8 @@ public class QueryExecutorImpl extends QueryExecutorBase {
                          | QueryExecutor.QUERY_ONESHOT
                          | QueryExecutor.QUERY_EXECUTE_AS_SIMPLE;
         beginFlags = updateQueryMode(beginFlags);
-        sendOneQuery(beginTransactionQuery, SimpleQuery.NO_PARAMETERS, 0, 0, beginFlags);
+        sendOneQuery(beginTransactionQueries[isolationLevelIndex], SimpleQuery.NO_PARAMETERS, 0, 0,
+            beginFlags);
         sendSync();
         pgStream.flush();
         processResults(handler, 0);
@@ -3534,15 +3541,18 @@ public class QueryExecutorImpl extends QueryExecutorBase {
    */
   private int estimatedReceiveBufferBytes;
 
-  private final SimpleQuery beginTransactionQuery =
-      new SimpleQuery(
-          new NativeQuery("BEGIN", null, false, SqlCommand.BLANK),
-          null, false);
+  /**
+   * Index into {@link #BEGIN_STATEMENTS} of the isolation level that {@code BEGIN} sets, see
+   * {@link #setTransactionIsolationLevel(Integer)}. {@code 0} when it names no level, so the
+   * server's {@code default_transaction_isolation} applies.
+   */
+  private int isolationLevelIndex;
 
-  private final SimpleQuery beginReadOnlyTransactionQuery =
-      new SimpleQuery(
-          new NativeQuery("BEGIN READ ONLY", null, false, SqlCommand.BLANK),
-          null, false);
+  // Each statement of BEGIN_STATEMENTS as a ready to send query, created once because a transaction
+  // starts with the first statement executed outside autocommit.
+  private final SimpleQuery[] beginTransactionQueries = createBeginQueries(false);
+
+  private final SimpleQuery[] beginReadOnlyTransactionQueries = createBeginQueries(true);
 
   private final SimpleQuery emptyQuery =
       new SimpleQuery(

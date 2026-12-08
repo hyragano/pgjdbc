@@ -4,6 +4,9 @@ Notable changes since version 42.0.0, read the complete [History of Changes](htt
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
+### Added
+* feat: add `transactionIsolationMode` connection property, one of `session` (the default, and the behaviour so far), `transaction`, or `always`. A connection pooler in transaction pooling mode, such as PgBouncer, can serve a session from a server connection that never saw the `SET SESSION CHARACTERISTICS` that `setTransactionIsolation(int)` sends, so a transaction could run at another level than the one the application set. In `transaction` mode the driver sends the level with the `BEGIN` of every transaction it opens, including those opened for `COPY`, large objects and an XA branch, so the level belongs to the transaction. In this mode it does not apply to statements executed in autocommit mode; `always` sets the session as well, so it does. Until the application sets a level, transactions run at the server's `default_transaction_isolation` [Issue #1880](https://github.com/pgjdbc/pgjdbc/issues/1880)
+
 ### Fixed
 * fix: with GSS encryption, `GSSInputStream.available()` now returns the number of decrypted bytes that have not been read yet. Before, it always returned 0. `PGConnection.getNotifications()` and reads during a non-blocking `COPY` now see those bytes at once [PR #4383](https://github.com/pgjdbc/pgjdbc/pull/4383)
 * fix: a JDBC escape whose keyword is followed by a tab, newline, carriage return, or form feed (`\f`) instead of a space is now processed. This applies to `{d ...}`, `{t ...}`, `{ts ...}`, `{fn ...}`, `{oj ...}`, and `{escape ...}`. `{d\t'1999-01-09'}` was passed through untouched, and the query failed with `ERROR: syntax error at or near "{"` [PR #4392](https://github.com/pgjdbc/pgjdbc/pull/4392)

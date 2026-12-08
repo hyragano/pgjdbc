@@ -1054,14 +1054,14 @@ public abstract class BaseDataSource implements CommonDataSource, Referenceable 
    * @see PGProperty#TRANSACTION_ISOLATION_MODE
    */
   public String getTransactionIsolationMode() {
-    return castNonNull(PGProperty.TRANSACTION_ISOLATION_MODE.get(properties));
+    return castNonNull(PGProperty.TRANSACTION_ISOLATION_MODE.getOrDefault(properties));
   }
 
   /**
    * @param mode The behavior when transaction isolation level is set
    * @see PGProperty#TRANSACTION_ISOLATION_MODE
    */
-  public void setTransactionIsolationMode(/* @Nullable */ String mode) {
+  public void setTransactionIsolationMode(@Nullable String mode) {
     PGProperty.TRANSACTION_ISOLATION_MODE.set(properties, mode);
   }
 

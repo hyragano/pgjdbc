@@ -241,7 +241,9 @@ public class PGXAConnection extends PGPooledConnection implements XAConnection, 
     // issued here.
     if (flags == TMNOFLAGS) {
       try {
-        conn.execSQLUpdate("BEGIN");
+        // The executor's BEGIN rather than a literal one: it carries the transaction isolation level
+        // that the connection sends with BEGIN, which the branch has to run at as well.
+        conn.execSQLUpdate(conn.getQueryExecutor().getBeginTransactionStatement());
       } catch (SQLException ex) {
         throw new PGXAException(GT.tr("Error opening transaction. start xid={0}", xid), ex,
             XAException.XAER_RMERR);
