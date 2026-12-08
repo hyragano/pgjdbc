@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import org.postgresql.Driver;
 import org.postgresql.PGEnvironment;
@@ -29,8 +30,13 @@ import uk.org.webcompere.systemstubs.properties.SystemProperties;
 import uk.org.webcompere.systemstubs.resource.Resources;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.lang.reflect.Method;
+import java.net.BindException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -64,6 +70,20 @@ class DriverTest {
     Driver driver = new Driver();
 
     assertThrows(SQLException.class, () -> driver.connect(null, new Properties()));
+  }
+
+  /**
+   * A null URL reaching acceptsURL() is a caller bug. It already threw an NPE before, but an
+   * opaque one from deep inside URL parsing; assert the explicit, message-carrying NPE so the
+   * fail-fast check is not silently dropped.
+   */
+  @Test
+  void acceptsUrlRejectsNull() {
+    Driver driver = new Driver();
+
+    NullPointerException npe =
+        assertThrows(NullPointerException.class, () -> driver.acceptsURL(null));
+    assertEquals("url", npe.getMessage());
   }
 
   /*
@@ -119,6 +139,35 @@ class DriverTest {
     verifyUrl(drv, "jdbc:postgresql://[::1],[::1]:5432/db", "[::1],[::1]", "5432,5432", "db");
     verifyUrl(drv, "jdbc:postgresql://[::1]:5740,127.0.0.1:5432/db", "[::1],127.0.0.1", "5740,5432",
         "db");
+  }
+
+  @Test
+  @DisableLogger(Driver.class)
+  void serviceInProperties() throws Exception {
+    URL urlFileProps = getClass().getResource("/pg_service/pgservicefileProps.conf");
+    assertNotNull(urlFileProps);
+    Resources.with(
+        new SystemProperties(PGEnvironment.ORG_POSTGRESQL_PGSERVICEFILE.getName(), urlFileProps.getFile())
+    ).execute(() -> {
+      Properties info = new Properties();
+      PGProperty.SERVICE.set(info, "driverTestService1");
+      Properties parsed = Driver.parseURL("jdbc:postgresql://", info);
+      assertNotNull(parsed);
+      assertEquals("test-host1", PGProperty.PG_HOST.getOrDefault(parsed));
+      assertEquals("5444", PGProperty.PG_PORT.getOrDefault(parsed));
+      assertEquals("testdb1", PGProperty.PG_DBNAME.getOrDefault(parsed));
+
+      Properties withDefaults = new Properties(info);
+      parsed = Driver.parseURL("jdbc:postgresql://", withDefaults);
+      assertNotNull(parsed);
+      assertEquals("test-host1", PGProperty.PG_HOST.getOrDefault(parsed));
+
+      PGProperty.SERVICE.set(info, "noSuchService");
+      parsed = Driver.parseURL("jdbc:postgresql:///?service=driverTestService1", info);
+      assertNotNull(parsed);
+      assertEquals("test-host1", PGProperty.PG_HOST.getOrDefault(parsed));
+      assertNull(Driver.parseURL("jdbc:postgresql://", info));
+    });
   }
 
   @Test
@@ -196,6 +245,65 @@ class DriverTest {
       assertNotNull(con,
           "DriverManager.getConnection(url + \"&user=...&password=...\") should succeed");
     }
+  }
+
+  /**
+   * Verifies that {@code localSocketAddress} reaches {@code socket.bind()} (see
+   * {@code PGStream.createSocket}).
+   *
+   * <p>The test points the property at an address that is not assigned to any local interface, so
+   * the bind must fail and surface as a {@link BindException}. If the property were ignored, the
+   * connection would proceed instead. This avoids inspecting {@code inet_client_addr()}, which is
+   * unreliable when the server is reached through a proxy or NAT — a Dockerised PostgreSQL, for
+   * example, reports the bridge gateway rather than the bound client address.</p>
+   *
+   * <p>The test is skipped on hosts that allow binding non-local addresses
+   * ({@code ip_nonlocal_bind}), where the bind would not fail.</p>
+   */
+  @Test
+  void connectWithLocalSocketAddress() throws Exception {
+    // 203.0.113.0/24 is TEST-NET-3 (RFC 5737); it is never assigned to a real interface.
+    String unassignableAddress = "203.0.113.1";
+    assumeFalse(canBind(unassignableAddress),
+        "host allows binding non-local addresses; cannot exercise the bind failure");
+
+    Properties props = new Properties();
+    PGProperty.USER.set(props, TestUtil.getUser());
+    PGProperty.PASSWORD.set(props, TestUtil.getPassword());
+    PGProperty.LOCAL_SOCKET_ADDRESS.set(props, unassignableAddress);
+
+    SQLException ex = assertThrows(SQLException.class,
+        () -> DriverManager.getConnection(TestUtil.getURL(), props),
+        "binding localSocketAddress to an unassignable address should fail the connection");
+
+    if (!hasCause(ex, BindException.class)) {
+      try {
+        fail("binding localSocketAddress to " + unassignableAddress
+            + " should fail with a BindException, but the connection failed differently");
+      } catch (AssertionError e) {
+        // Attach the original failure so its full stack trace reaches the CI logs.
+        e.addSuppressed(ex);
+        throw e;
+      }
+    }
+  }
+
+  private static boolean canBind(String address) throws Exception {
+    try (Socket socket = new Socket()) {
+      socket.bind(new InetSocketAddress(InetAddress.getByName(address), 0));
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  private static boolean hasCause(Throwable throwable, Class<? extends Throwable> type) {
+    for (Throwable c = throwable; c != null; c = c.getCause()) {
+      if (type.isInstance(c)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

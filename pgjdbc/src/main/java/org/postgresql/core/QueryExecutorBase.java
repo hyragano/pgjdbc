@@ -47,15 +47,18 @@ public abstract class QueryExecutorBase implements QueryExecutor {
   private byte @Nullable[] cancelKey;
   protected final QueryExecutorCloseAction closeAction;
   private @MonotonicNonNull String serverVersion;
-  private int serverVersionNum;
+  // null until it is parsed, since 0 is also the result for a version the parser does not know
+  private @Nullable Integer serverVersionNum;
   private volatile TransactionState transactionState = TransactionState.IDLE;
   private final boolean reWriteBatchedInserts;
+  private final int reWriteBatchedInsertsSize;
   private final boolean columnSanitiserDisabled;
   private final EscapeSyntaxCallMode escapeSyntaxCallMode;
   private final boolean quoteReturningIdentifiers;
   private PreferQueryMode preferQueryMode;
   private AutoSave autoSave;
   private boolean flushCacheOnDeallocate = true;
+  private boolean flushCacheOnDdl = true;
   protected final boolean logServerErrorDetail;
 
   // default value for server versions that don't report standard_conforming_strings
@@ -82,6 +85,7 @@ public abstract class QueryExecutorBase implements QueryExecutor {
     this.database = PGProperty.PG_DBNAME.getOrDefault(info);
     this.cancelSignalTimeout = cancelSignalTimeout;
     this.reWriteBatchedInserts = PGProperty.REWRITE_BATCHED_INSERTS.getBoolean(info);
+    this.reWriteBatchedInsertsSize = Math.max(0, PGProperty.REWRITE_BATCHED_INSERTS_SIZE.getInt(info));
     this.columnSanitiserDisabled = PGProperty.DISABLE_COLUMN_SANITISER.getBoolean(info);
     String callMode = PGProperty.ESCAPE_SYNTAX_CALL_MODE.getOrDefault(info);
     this.escapeSyntaxCallMode = EscapeSyntaxCallMode.of(callMode);
@@ -166,10 +170,8 @@ public abstract class QueryExecutorBase implements QueryExecutor {
 
   @Override
   public void close() {
-    if (closeAction.isClosed()) {
-      return;
-    }
-
+    // No isClosed() guard. isClosed is true on a broken stream but only the close action
+    // releases its descriptor, and the action is idempotent anyway.
     try {
       getCloseAction().close();
     } catch (IOException ioe) {
@@ -271,10 +273,11 @@ public abstract class QueryExecutorBase implements QueryExecutor {
 
   @Override
   public int getServerVersionNum() {
-    if (serverVersionNum != 0) {
-      return serverVersionNum;
+    Integer serverVersionNum = this.serverVersionNum;
+    if (serverVersionNum == null) {
+      serverVersionNum = Utils.parseServerVersionStr(getServerVersion());
+      this.serverVersionNum = serverVersionNum;
     }
-    serverVersionNum = Utils.parseServerVersionStr(getServerVersion());
     return serverVersionNum;
   }
 
@@ -325,20 +328,25 @@ public abstract class QueryExecutorBase implements QueryExecutor {
   }
 
   @Override
+  public int getReWriteBatchedInsertsSize() {
+    return this.reWriteBatchedInsertsSize;
+  }
+
+  @Override
   public final CachedQuery borrowQuery(String sql) throws SQLException {
-    return statementCache.borrow(sql);
+    return statementCache.borrow(createQueryKey(sql, true, true));
   }
 
   @Override
   public final CachedQuery borrowCallableQuery(String sql) throws SQLException {
-    return statementCache.borrow(new CallableQueryKey(sql));
+    return statementCache.borrow(new CallableQueryKey(sql, standardConformingStrings));
   }
 
   @Override
   public final CachedQuery borrowReturningQuery(String sql, String @Nullable [] columnNames)
       throws SQLException {
     return statementCache.borrow(new QueryWithReturningColumnsKey(sql, true, true,
-        columnNames
+        standardConformingStrings, columnNames
     ));
   }
 
@@ -358,12 +366,16 @@ public abstract class QueryExecutorBase implements QueryExecutor {
     Object key;
     if (columnNames == null || columnNames.length != 0) {
       // Null means "return whatever sensible columns are" (e.g. primary key, or serial, or something like that)
-      key = new QueryWithReturningColumnsKey(sql, isParameterized, escapeProcessing, columnNames);
-    } else if (isParameterized) {
+      key = new QueryWithReturningColumnsKey(sql, isParameterized, escapeProcessing,
+          standardConformingStrings, columnNames);
+    } else if (isParameterized && standardConformingStrings) {
       // If no generated columns requested, just use the SQL as a cache key
       key = sql;
+    } else if (isParameterized) {
+      // This matches the String key, which always has escape processing.
+      key = new BaseQueryKey(sql, true, true, false);
     } else {
-      key = new BaseQueryKey(sql, false, escapeProcessing);
+      key = new BaseQueryKey(sql, false, escapeProcessing, standardConformingStrings);
     }
     return key;
   }
@@ -460,6 +472,16 @@ public abstract class QueryExecutorBase implements QueryExecutor {
   @Override
   public void setFlushCacheOnDeallocate(boolean flushCacheOnDeallocate) {
     this.flushCacheOnDeallocate = flushCacheOnDeallocate;
+  }
+
+  @Override
+  public boolean isFlushCacheOnDdl() {
+    return flushCacheOnDdl;
+  }
+
+  @Override
+  public void setFlushCacheOnDdl(boolean flushCacheOnDdl) {
+    this.flushCacheOnDdl = flushCacheOnDdl;
   }
 
   protected boolean hasNotifications() {

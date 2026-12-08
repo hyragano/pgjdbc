@@ -22,6 +22,112 @@ For security purposes, we sign our releases with these PGP keys:
 
 ## Security Advisories
 
+### requireAuth is silently not enforced when the value excludes every authentication method (CVE-2026-107314)
+
+#### Impact
+
+When the `requireAuth` connection property excludes all six authentication methods the driver knows, for example `requireAuth=!password,!md5,!gss,!sspi,!scram-sha-256,!none`, releases 42.7.11 through 42.7.13 enforce no restriction. The driver accepts any method the server asks for, including cleartext `password`. An attacker between the application and its server can ask for cleartext password authentication and receive the database password.
+
+The six exclusions may appear in any order, with or without spaces around the commas. A value without a method in it, such as `requireAuth=,`, is affected the same way. Other values are enforced correctly: a positive list such as `requireAuth=scram-sha-256`, and a partial exclusion such as `requireAuth=!password,!md5`. `requireAuth` has no default value, so a deployment that does not set it is not affected.
+
+#### Patches
+
+Fixed in pgJDBC 42.7.14. A connection whose `requireAuth` value excludes every method now fails with SQLState `08004` and the message `Authentication method is not allowed by requireAuth`. When `channelBinding=require` is also set and the server asks for a method other than SCRAM, the connection fails with SQLState `08004` and the channel binding message instead: `Channel binding is required, but server requested '<method>' authentication.`, where `<method>` is the method the server asked for.
+
+A value without a method in it now fails with SQLState `22023` and the message `Invalid authentication method: <value>`, where `<value>` is the `requireAuth` value, for example `Invalid authentication method: ,`.
+
+After the upgrade, a configuration with such a value can no longer connect. Replace the value with a positive list of the methods your server uses.
+
+#### Workarounds
+
+Replace the value with a positive list of the methods your server uses, for example `requireAuth=scram-sha-256`. Every affected release enforces a positive list correctly.
+
+A deployment that uses SCRAM over TLS can also set `channelBinding=require`, which refuses every authentication request other than SCRAM. It needs a server that offers `SCRAM-SHA-256-PLUS`, so a deployment that uses md5, GSS, or SSPI cannot use it.
+
+Independently of this issue, set `sslmode=verify-full` with a trusted CA, so that an attacker cannot present a substitute server.
+
+Reported by [Daniel Coles](https://github.com/manus-pi)
+
+See the [Security Advisory](https://github.com/pgjdbc/pgjdbc/security/advisories/GHSA-rhp9-mr79-r74h) for full detail.
+
+### Driver stores bytes of earlier statements when it pads a value shorter than its declared length (CVE-2026-107315)
+
+#### Impact
+
+When an application sends a value shorter than its declared length, the driver pads the value to the declared length. Releases 42.7.4 through 42.7.13 pad with bytes of messages sent earlier on the same connection instead of zeros, and the server stores them. The padding can contain SQL text and parameter values of earlier statements, which on a pooled connection can come from other requests. When the data ends exactly at a send buffer boundary, the padding holds the bytes sent just before it, such as other parameters of the same statement and earlier rows of the same batch. Each padded value can carry up to `maxSendBufferSize` bytes of earlier traffic (8192 by default), or up to 16320 bytes on a GSS-encrypted connection with MIT Kerberos, repeated to fill the padding. An attacker who can make the application store such a value and read it back can repeat this to collect earlier traffic.
+
+The declared length reaches the driver through these calls:
+
+* `PreparedStatement.setObject(int, ByteStreamWriter)` and `CopyIn.writeToCopy(ByteStreamWriter)`, when `ByteStreamWriter.getLength()` is larger than what `writeTo()` writes
+* `CopyIn.writeToCopy(byte[], int, int)`, `LargeObject.write(byte[], int, int)`, and `Blob.setBytes(long, byte[], int, int)`, when the length runs past the end of the array
+* `PGCopyOutputStream.write(byte[], int, int)`, when the length runs past the end of the array and is larger than the stream's buffer (64 KiB by default)
+
+An application whose declared lengths always match its data is not affected. Releases 42.7.3 and earlier pad with zeros. Values that an affected release stored through one of these calls can already contain this data.
+
+#### Patches
+
+Fixed in pgJDBC 42.7.14. The driver pads with zeros.
+
+#### Workarounds
+
+No connection property turns this behavior off. Make the declared length match the data.
+
+Found by [Vladimir Sitnikov](https://github.com/vlsi)
+
+See the [Security Advisory](https://github.com/pgjdbc/pgjdbc/security/advisories/GHSA-f64h-wr5q-3qf3) for full detail.
+
+### Driver stores bytes of earlier messages in place of a large value on GSS-encrypted connections (CVE-2026-107313)
+
+#### Impact
+
+On a connection with GSS encryption (`gssEncMode=prefer` or `require`, to a server that accepts GSS encryption), releases 42.7.4 and 42.7.5 can send the previous contents of the GSS send buffer in place of the first 16320 bytes of a value, which is the buffer size with MIT Kerberos. The server stores the value without an error. The stored value then holds bytes the driver sent just before it on that connection, such as the statement's SQL text, its other parameters, and earlier rows of the same batch. Most affected writes fail instead with `An I/O error occurred while sending to the backend.`
+
+The values affected are at least 16320 bytes long and are written from a byte array: bind parameters set with `setString` or `setBytes`, `ByteStreamWriter` parameters, `CopyIn.writeToCopy`, and `LargeObject.write`. `InputStream` parameters such as `setBinaryStream` are not affected. Connections without GSS encryption are not affected, and the default, `gssEncMode=allow`, does not start GSS encryption. Releases 42.7.3 and earlier are not affected.
+
+#### Patches
+
+Fixed in pgJDBC 42.7.6 by [PR #3500](https://github.com/pgjdbc/pgjdbc/pull/3500). Values that 42.7.4 or 42.7.5 stored over GSS encryption can already contain this data.
+
+#### Workarounds
+
+On 42.7.4 and 42.7.5, set `gssEncMode=disable` and use TLS for transport encryption instead.
+
+Found by [Vladimir Sitnikov](https://github.com/vlsi)
+
+See the [Security Advisory](https://github.com/pgjdbc/pgjdbc/security/advisories/GHSA-hggc-j2qh-988m) for full detail.
+
+### Silent Channel-Binding Authentication Downgrade (CVE-2026-54291)
+
+#### Impact
+
+`channelBinding=require` connections can be silently downgraded from `SCRAM-SHA-256-PLUS` (with channel binding) to plain `SCRAM-SHA-256` (without it), losing the man-in-the-middle protection the setting is meant to guarantee. An attacker who can intercept the TLS connection triggers the downgrade with a certificate whose signature algorithm has no `tls-server-end-point` channel-binding hash. Examples are Ed25519, Ed448, and post-quantum algorithms.
+
+Two issues combine in releases 42.7.4 through 42.7.11:
+
+1. The bundled `com.ongres.scram:scram-client` (3.1 or 3.2) returns an empty byte array instead of failing when it cannot derive the binding hash for such a certificate. This is the library issue tracked as [GHSA-p9jg-fcr6-3mhf](https://github.com/advisories/GHSA-p9jg-fcr6-3mhf).
+2. pgJDBC does not enforce `channelBinding=require` where it matters. `ScramAuthenticator` checks only that the server *advertised* a `-PLUS` mechanism; it neither rejects the empty binding nor checks that the *negotiated* mechanism uses channel binding. The connection therefore downgrades silently.
+
+Only connections that set `channelBinding=require` are affected. Under the default `prefer` policy, and under `allow` or `disable`, falling back to plain SCRAM is the documented behaviour. Releases before 42.7.4 are unaffected, because they do not support channel binding.
+
+#### Patches
+
+Fixed in pgJDBC 42.7.12. The driver now enforces channel binding in its own code, independently of the `scram-client` version:
+
+- Under `channelBinding=require`, it fails the connection when no channel-binding data can be extracted from the server certificate, instead of passing an empty value to the SCRAM client. The error names the certificate signature algorithm.
+- After negotiation, it requires the selected mechanism to use channel binding (a `-PLUS` mechanism) whenever `channelBinding=require` is set, regardless of how negotiation resolved.
+
+Upgrade to 42.7.12 or later.
+
+#### Workarounds
+
+No pgJDBC setting restores channel-binding enforcement on an affected release; upgrading is the fix.
+
+If you cannot upgrade immediately, verify the server certificate at the TLS layer so that a man-in-the-middle cannot present a substitute certificate. Set `sslmode=verify-full` with a truststore that contains only your server's CA. This defence is independent of channel binding and blocks the same attacker.
+
+Reported by [KEIJOT](https://github.com/KEIJOT)
+
+See the [Security Advisory](https://github.com/pgjdbc/pgjdbc/security/advisories/GHSA-j92g-9f8w-j867) for full detail.
+
 ### SQL Injection via line comment generation
 
 #### Impact

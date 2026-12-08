@@ -178,6 +178,13 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     Encoding.canonicalize("in_hot_standby");
   }
 
+  class DiscardResultHandler extends ResultHandlerBase {
+    @Override
+    public void handleWarning(SQLWarning warning) {
+      addWarning(warning);
+    }
+  }
+
   /**
    * TimeZone of the current connection (TimeZone backend parameter).
    */
@@ -211,6 +218,33 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   private final SimpleQuery sync = (SimpleQuery) createQuery("SYNC", false, true).query;
 
   private short deallocateEpoch;
+
+  /**
+   * Number of leading characters of a {@code SET}/{@code RESET} statement that are scanned for the
+   * {@code search_path} token. Long statements are not scanned in full so the execute path stays
+   * cheap.
+   */
+  private static final int SEARCH_PATH_SCAN_LIMIT = 1024;
+
+  /**
+   * The longest copy response is 4 (length) + 1 (overall format) + 2 (field count) + 2 per
+   * field. The count is read through {@link PGStream#receiveInteger2()}, which is unsigned, so
+   * 0xFFFF and not Short.MAX_VALUE.
+   */
+  private static final int MAX_COPY_RESPONSE_LENGTH = 7 + 2 * 0xFFFF;
+
+  /**
+   * The longest ParameterDescription is 4 (length) + 2 (parameter count) + 4 per parameter.
+   * The count is unsigned and a statement can have 65535 parameters, so the whole range is
+   * reachable.
+   */
+  private static final int MAX_PARAMETER_DESCRIPTION_LENGTH = 6 + 4 * 0xFFFF;
+
+  /**
+   * The shortest field description in a RowDescription is an empty name and its terminator,
+   * then table OID, column position, type OID, type length, type modifier and format code.
+   */
+  private static final int MIN_FIELD_DESCRIPTION_LENGTH = 1 + 4 + 2 + 4 + 2 + 4 + 2;
 
   /**
    * This caches the latest observed {@code set search_path} query so the reset of prepared
@@ -396,6 +430,26 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     }
   }
 
+  /**
+   * Simple query mode puts parameter values into the SQL text, so the string literals must end at
+   * the same positions for the backend as for the parser.
+   */
+  private void checkStandardConformingStrings(Query query, int flags) throws SQLException {
+    if ((flags & QUERY_EXECUTE_AS_SIMPLE) == 0) {
+      return;
+    }
+    Query[] subqueries = query.getSubqueries();
+    if (subqueries != null) {
+      for (Query subquery : subqueries) {
+        checkStandardConformingStrings(subquery, flags);
+      }
+    } else if (!((SimpleQuery) query).getNativeQuery().isParsedFor(getStandardConformingStrings())) {
+      throw new PSQLException(
+          GT.tr("standard_conforming_strings has changed since the statement was prepared. Prepare the statement again."),
+          PSQLState.OBJECT_NOT_IN_STATE);
+    }
+  }
+
   @Override
   public void execute(Query query, @Nullable ParameterList parameters,
       ResultHandler handler,
@@ -419,6 +473,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
       }
 
       flags = updateQueryMode(flags);
+      checkStandardConformingStrings(query, flags);
 
       boolean describeOnly = (QUERY_DESCRIBE_ONLY & flags) != 0;
 
@@ -442,6 +497,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           } else {
             sendSync();
           }
+          pgStream.flush();
           processResults(handler, flags, adaptiveFetch);
           estimatedReceiveBufferBytes = 0;
         } catch (PGBindException se) {
@@ -460,6 +516,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           // transaction in progress?
           //
           sendSync();
+          pgStream.flush();
           processResults(handler, flags, adaptiveFetch);
           estimatedReceiveBufferBytes = 0;
           handler
@@ -471,6 +528,10 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         handler.handleError(
             new PSQLException(GT.tr("An I/O error occurred while sending to the backend."),
                 PSQLState.CONNECTION_FAILURE, e));
+      } catch (Throwable e) {
+        // The send buffer can hold part of a message, or the reply can be partly unread.
+        abort();
+        throw e;
       }
 
       try {
@@ -516,13 +577,17 @@ public class QueryExecutorImpl extends QueryExecutorBase {
       return true;
     }
     String sql = query.getNativeSql();
-    // SET TRANSACTION ISOLATION LEVEL and SET SESSION CHARACTERISTICS cannot be called in subtransaction
+    // SET TRANSACTION ISOLATION LEVEL and SET SESSION CHARACTERISTICS cannot be called in subtransaction.
+    // The optional LOCAL/SESSION qualifier (SET LOCAL TRANSACTION, SET SESSION TRANSACTION) hits the same
+    // restriction, so all of those forms must not be preceded by an automatic SAVEPOINT either.
     // SAVEPOINT commands cannot use autosave because:
     // - SAVEPOINT: releasing the autosave would destroy the user's savepoint (created after autosave)
     // - RELEASE SAVEPOINT: same issue, plus the released savepoint might no longer exist
     // - ROLLBACK TO SAVEPOINT: destroys savepoints created after the target, including autosave
     return "COMMIT".equalsIgnoreCase(sql)
         || startsWithIgnoreCase(sql, "SET TRANSACTION")
+        || startsWithIgnoreCase(sql, "SET LOCAL TRANSACTION")
+        || startsWithIgnoreCase(sql, "SET SESSION TRANSACTION")
         || startsWithIgnoreCase(sql, "SET SESSION CHARACTERISTICS")
         || startsWithIgnoreCase(sql, "SAVEPOINT")
         || startsWithIgnoreCase(sql, "RELEASE")
@@ -547,6 +612,8 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     try {
       sendOneQuery(releaseAutoSave, SimpleQuery.NO_PARAMETERS, 1, 0,
           QUERY_NO_RESULTS | QUERY_NO_METADATA | QUERY_EXECUTE_AS_SIMPLE);
+      // No response processing follows, so flush the deferred cleanup before returning.
+      pgStream.flush();
     } catch (IOException ex) {
       throw new PSQLException(GT.tr("Error releasing savepoint"), PSQLState.IO_ERROR);
     }
@@ -646,6 +713,9 @@ public class QueryExecutorImpl extends QueryExecutorBase {
       }
 
       flags = updateQueryMode(flags);
+      for (Query query : queries) {
+        checkStandardConformingStrings(query, flags);
+      }
 
       boolean describeOnly = (QUERY_DESCRIBE_ONLY & flags) != 0;
       // Check parameters and resolve OIDs.
@@ -665,7 +735,13 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         estimatedReceiveBufferBytes = 0;
 
         for (int i = 0; i < queries.length; i++) {
-          Query query = queries[i];
+          SimpleQuery query = (SimpleQuery) queries[i];
+          if (i == 0) {
+            estimatedReceiveBufferBytes += estimateQueryResponseBytes(query, flags);
+          } else {
+            flushIfDeadlockRisk(query, handler, batchHandler, flags);
+          }
+
           V3ParameterList parameters = (V3ParameterList) parameterLists[i];
           if (parameters == null) {
             parameters = SimpleQuery.NO_PARAMETERS;
@@ -679,12 +755,12 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         }
 
         if (handler.getException() == null) {
-          if ((flags & QueryExecutor.QUERY_EXECUTE_AS_SIMPLE) != 0) {
-            // Sync message is not required for 'Q' execution as 'Q' ends with ReadyForQuery message
-            // on its own
-          } else {
+          // Sync message is not required for 'Q' execution as 'Q' ends with ReadyForQuery message
+          // on its own
+          if ((flags & QueryExecutor.QUERY_EXECUTE_AS_SIMPLE) == 0) {
             sendSync();
           }
+          pgStream.flush();
           processResults(handler, flags, adaptiveFetch);
           estimatedReceiveBufferBytes = 0;
         }
@@ -693,6 +769,10 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         handler.handleError(
             new PSQLException(GT.tr("An I/O error occurred while sending to the backend."),
                 PSQLState.CONNECTION_FAILURE, e));
+      } catch (Throwable e) {
+        // The send buffer can hold part of a message, or the reply can be partly unread.
+        abort();
+        throw e;
       }
 
       try {
@@ -814,7 +894,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         // from cleanupSavepoints). These responses would otherwise be misinterpreted
         // by receiveFastpathResult(). See https://github.com/pgjdbc/pgjdbc/issues/3910
         if (!pendingExecuteQueue.isEmpty()) {
-          processResults(new ResultHandlerBase(), 0);
+          processResults(new DiscardResultHandler(), 0);
         }
         sendFastpathCall(fnid, (SimpleParameterList) parameters);
         return receiveFastpathResult();
@@ -867,6 +947,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         beginFlags = updateQueryMode(beginFlags);
         sendOneQuery(beginTransactionQuery, SimpleQuery.NO_PARAMETERS, 0, 0, beginFlags);
         sendSync();
+        pgStream.flush();
         processResults(handler, 0);
         estimatedReceiveBufferBytes = 0;
       } catch (IOException ioe) {
@@ -897,17 +978,25 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     // + 2 (result format)
 
     int paramCount = params.getParameterCount();
-    int encodedSize = 0;
+    long encodedSize = 0;
     for (int i = 1; i <= paramCount; i++) {
       if (params.isNull(i)) {
         encodedSize += 4;
       } else {
-        encodedSize += 4 + params.getV3Length(i);
+        encodedSize += 4L + params.getV3Length(i);
       }
+    }
+    encodedSize += 4 + 4 + 2 + 2L * paramCount + 2 + 2;
+
+    // The backend does not accept a message larger than MaxAllocSize, see sendBind.
+    if (encodedSize > 0x3fffffff) {
+      throw new PSQLException(GT.tr(
+          "FunctionCall message length {0} too long.  This can be caused by very large or incorrect length specifications on fastpath arguments.",
+          encodedSize), PSQLState.INVALID_PARAMETER_VALUE);
     }
 
     pgStream.sendChar(PgMessageType.FUNCTION_CALL_REQ);
-    pgStream.sendInteger4(4 + 4 + 2 + 2 * paramCount + 2 + encodedSize + 2);
+    pgStream.sendInteger4((int) encodedSize);
     pgStream.sendInteger4(fnid);
     pgStream.sendInteger2(paramCount);
     for (int i = 1; i <= paramCount; i++) {
@@ -969,7 +1058,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           if (useTimeout && timeoutMillis >= 0) {
             setSocketTimeout(timeoutMillis);
           }
-          int c = pgStream.receiveChar();
+          int c = pgStream.receiveMessageType();
           if (useTimeout && timeoutMillis >= 0) {
             setSocketTimeout(0); // Don't timeout after first char
           }
@@ -994,6 +1083,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
               }
               break;
             default:
+              pgStream.setBroken();
               throw new PSQLException(GT.tr("Unknown Response Type {0}.", (char) c),
                   PSQLState.CONNECTION_FAILURE);
           }
@@ -1029,7 +1119,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     byte[] returnValue = null;
 
     while (!endQuery) {
-      int c = pgStream.receiveChar();
+      int c = pgStream.receiveMessageType();
       switch (c) {
         case PgMessageType.ASYNCHRONOUS_NOTICE:
           receiveAsyncNotify();
@@ -1057,9 +1147,16 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         case PgMessageType.FUNCTION_CALL_RESPONSE:
-          @SuppressWarnings("unused")
-          int msgLen = pgStream.receiveInteger4();
+          int msgLen = pgStream.receiveMessageLength("FunctionCallResponse", 8,
+              PGStream.MAX_MESSAGE_LENGTH);
           int valueLen = pgStream.receiveInteger4();
+          // -1 is null and carries no bytes. Any other length fills the message exactly.
+          int expectedLen = valueLen == -1 ? 8 : 8 + valueLen;
+          if (valueLen < -1 || msgLen != expectedLen) {
+            throw pgStream.protocolViolation(GT.tr("Function call result of {0} bytes does not"
+                + " fill a message of {1} bytes.", String.valueOf(valueLen),
+                String.valueOf(msgLen)));
+          }
 
           LOGGER.log(Level.FINEST, " <=BE FunctionCallResponse({0} bytes)", valueLen);
 
@@ -1085,6 +1182,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         default:
+          pgStream.setBroken();
           throw new PSQLException(GT.tr("Unknown Response Type {0}.", (char) c),
               PSQLState.CONNECTION_FAILURE);
       }
@@ -1125,7 +1223,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         // from cleanupSavepoints). These responses would otherwise be misinterpreted
         // by processCopyResults(). See https://github.com/pgjdbc/pgjdbc/issues/3910
         if (!pendingExecuteQueue.isEmpty()) {
-          processResults(new ResultHandlerBase(), 0);
+          processResults(new DiscardResultHandler(), 0);
         }
         LOGGER.log(Level.FINEST, " FE=> Query(CopyStart)");
 
@@ -1154,9 +1252,15 @@ public class QueryExecutorImpl extends QueryExecutorBase {
    */
   private void initCopy(CopyOperationImpl op) throws SQLException, IOException {
     try (ResourceLock ignore = lock.obtain()) {
-      pgStream.receiveInteger4(); // length not used
+      int len = pgStream.receiveMessageLength("CopyResponse", 7, MAX_COPY_RESPONSE_LENGTH);
       int rowFormat = pgStream.receiveChar();
       int numFields = pgStream.receiveInteger2();
+      // The formats are the whole body, so the count is determined by the length.
+      if (len != 7 + 2 * numFields) {
+        throw pgStream.protocolViolation(GT.tr(
+            "Copy response of {0} bytes does not hold exactly {1} field formats.",
+            String.valueOf(len), String.valueOf(numFields)));
+      }
       int[] fieldFormats = new int[numFields];
 
       for (int i = 0; i < numFields; i++) {
@@ -1207,6 +1311,12 @@ public class QueryExecutorImpl extends QueryExecutorBase {
                 e.setNextException(error);
               }
               error = se;
+              // A backend answers CopyFail with one ErrorResponse and ReadyForQuery, which one call
+              // reads. After a second failure the stream cannot be trusted to reach ReadyForQuery.
+              if (errors > 1) {
+                abort();
+                break;
+              }
             }
           } while (hasLock(op));
         }
@@ -1448,7 +1558,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           }
         }
 
-        int c = pgStream.receiveChar();
+        int c = pgStream.receiveMessageType();
         switch (c) {
 
           case PgMessageType.ASYNCHRONOUS_NOTICE:
@@ -1537,9 +1647,11 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
             LOGGER.log(Level.FINEST, " <=BE CopyData");
 
-            len = pgStream.receiveInteger4() - 4;
-
-            assert len > 0 : "Copy Data length must be greater than 4";
+            // CopyData keeps the MaxAllocSize limit. The protocol gives it no smaller one, and
+            // a COPY row or a logical replication message can be that large, so if the stream
+            // goes out of sync inside a COPY the driver can still make one large allocation.
+            // maxResultBuffer is documented for result sets, so it is not used here.
+            len = pgStream.receiveMessageLength("CopyData", 4, PGStream.MAX_MESSAGE_LENGTH) - 4;
 
             byte[] buf = pgStream.receive(len);
             if (op == null) {
@@ -1559,7 +1671,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
             LOGGER.log(Level.FINEST, " <=BE CopyDone");
 
-            len = pgStream.receiveInteger4() - 4;
+            len = pgStream.receiveMessageLength("CopyDone", 4, PGStream.MAX_SMALL_MESSAGE_LENGTH) - 4;
             if (len > 0) {
               pgStream.receive(len); // not in specification; should never appear
             }
@@ -1596,17 +1708,17 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           case PgMessageType.ROW_DESCRIPTION_RESPONSE: // Row Description (response to Describe)
             LOGGER.log(Level.FINEST, " <=BE RowDescription (during copy ignored)");
 
-            skipMessage();
+            skipMessage("RowDescription", PGStream.MAX_MESSAGE_LENGTH);
             break;
 
           case PgMessageType.DATA_ROW_RESPONSE: // DataRow
             LOGGER.log(Level.FINEST, " <=BE DataRow (during copy ignored)");
 
-            skipMessage();
+            skipMessage("DataRow", PGStream.MAX_MESSAGE_LENGTH);
             break;
 
           default:
-            throw new IOException(
+            throw pgStream.protocolViolation(
                 GT.tr("Unexpected packet type during copy: {0}", Integer.toString(c)));
         }
 
@@ -1633,22 +1745,27 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     }
   }
 
-  /*
-   * To prevent client/server protocol deadlocks, we try to manage the estimated recv buffer size
-   * and force a sync +flush and process results if we think it might be getting too full.
-   *
-   * See the comments above MAX_BUFFERED_RECV_BYTES's declaration for details.
+  /**
+   * Returns estimated number of bytes produced by a single query execution, or
+   * {@link #MAX_BUFFERED_RECV_BYTES} if no estimation can be made.
+   * @param query input query
+   * @param flags query execution flags
+   * @return estimated number of bytes produced by a single query execution or MAX_BUFFERED_RECV_BYTES
    */
-  private void flushIfDeadlockRisk(Query query, boolean disallowBatching,
-      ResultHandler resultHandler,
-      @Nullable BatchResultHandler batchHandler,
-      final int flags) throws IOException {
+  private static int estimateQueryResponseBytes(SimpleQuery query, int flags) {
     // Assume all statements need at least this much reply buffer space,
     // plus params
-    estimatedReceiveBufferBytes += NODATA_QUERY_RESPONSE_SIZE_BYTES;
+    int resultBytes = NODATA_QUERY_RESPONSE_SIZE_BYTES;
 
-    SimpleQuery sq = (SimpleQuery) query;
-    if (sq.isStatementDescribed()) {
+    // We know this is deprecated, but still respect it in case anyone's using it.
+    // PgJDBC its self no longer does.
+    @SuppressWarnings("deprecation")
+    boolean disallowBatching = (flags & QueryExecutor.QUERY_DISALLOW_BATCHING) != 0;
+    if (disallowBatching) {
+      return MAX_BUFFERED_RECV_BYTES;
+    }
+
+    if (query.isStatementDescribed()) {
       /*
        * Estimate the response size of the fields and add it to the expected response size.
        *
@@ -1656,13 +1773,13 @@ public class QueryExecutorImpl extends QueryExecutorBase {
        * case for batches and we're leaving plenty of breathing room in this approach. It's still
        * not deadlock-proof though; see pgjdbc github issues #194 and #195.
        */
-      int maxResultRowSize = sq.getMaxResultRowSize();
+      int maxResultRowSize = query.getMaxResultRowSize();
       if (maxResultRowSize >= 0) {
-        estimatedReceiveBufferBytes += maxResultRowSize;
+        resultBytes += maxResultRowSize;
       } else {
         LOGGER.log(Level.FINEST, "Couldn''t estimate result size or result size unbounded, "
             + "disabling batching for this query.");
-        disallowBatching = true;
+        return MAX_BUFFERED_RECV_BYTES;
       }
     } else {
       /*
@@ -1672,17 +1789,35 @@ public class QueryExecutorImpl extends QueryExecutorBase {
        * NODATA_QUERY_RESPONSE_SIZE_BYTES is enough to cover it.
        */
     }
+    return resultBytes;
+  }
 
-    if (disallowBatching || estimatedReceiveBufferBytes >= MAX_BUFFERED_RECV_BYTES) {
+  /*
+   * To prevent client/server protocol deadlocks, we try to manage the estimated recv buffer size
+   * and force a sync +flush and process results if we think it might be getting too full.
+   *
+   * See the comments above MAX_BUFFERED_RECV_BYTES's declaration for details.
+   */
+  private void flushIfDeadlockRisk(SimpleQuery query,
+      ResultHandler resultHandler,
+      @Nullable BatchResultHandler batchHandler,
+      final int flags) throws IOException {
+    int resultBytes = estimateQueryResponseBytes(query, flags);
+
+    int estimatedReceiveBufferBytesTotal = estimatedReceiveBufferBytes + resultBytes;
+    if (estimatedReceiveBufferBytesTotal < MAX_BUFFERED_RECV_BYTES) {
+      estimatedReceiveBufferBytes = estimatedReceiveBufferBytesTotal;
+    } else {
       LOGGER.log(Level.FINEST, "Forcing Sync, receive buffer full or batching disallowed");
       sendSync();
+      pgStream.flush();
       processResults(resultHandler, flags);
-      estimatedReceiveBufferBytes = 0;
+      // We've processed incoming bytes, and the query to be executed would consume receive buffer
+      estimatedReceiveBufferBytes = resultBytes;
       if (batchHandler != null) {
         batchHandler.secureProgress();
       }
     }
-
   }
 
   /*
@@ -1695,14 +1830,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     Query[] subqueries = query.getSubqueries();
     SimpleParameterList[] subparams = parameters.getSubparams();
 
-    // We know this is deprecated, but still respect it in case anyone's using it.
-    // PgJDBC its self no longer does.
-    @SuppressWarnings("deprecation")
-    boolean disallowBatching = (flags & QueryExecutor.QUERY_DISALLOW_BATCHING) != 0;
-
     if (subqueries == null) {
-      flushIfDeadlockRisk(query, disallowBatching, resultHandler, batchHandler, flags);
-
       // If we saw errors, don't send anything more.
       if (resultHandler.getException() == null) {
         if (fetchSize != 0) {
@@ -1713,12 +1841,15 @@ public class QueryExecutorImpl extends QueryExecutorBase {
       }
     } else {
       for (int i = 0; i < subqueries.length; i++) {
-        final Query subquery = subqueries[i];
-        flushIfDeadlockRisk(subquery, disallowBatching, resultHandler, batchHandler, flags);
-
-        // If we saw errors, don't send anything more.
-        if (resultHandler.getException() != null) {
-          break;
+        final SimpleQuery subquery = (SimpleQuery) subqueries[i];
+        if (i == 0) {
+          estimatedReceiveBufferBytes += estimateQueryResponseBytes(subquery, flags);
+        } else {
+          flushIfDeadlockRisk(subquery, resultHandler, batchHandler, flags);
+          // If we saw errors, don't send anything more.
+          if (resultHandler.getException() != null) {
+            break;
+          }
         }
 
         // In the situation where parameters is already
@@ -1744,18 +1875,11 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   //
 
   private void sendSync() throws IOException {
-    sendSync(true);
-  }
-
-  private void sendSync(boolean flush) throws IOException {
     inExtendedProtocol = false;
     LOGGER.log(Level.FINEST, " FE=> Sync");
 
     pgStream.sendChar(PgMessageType.SYNC_REQUEST); // Sync
     pgStream.sendInteger4(4); // Length
-    if (flush) {
-      pgStream.flush();
-    }
     // Below "add queues" are likely not required at all
     pendingExecuteQueue.add(new ExecuteRequest(sync, null, true));
     pendingDescribePortalQueue.add(sync);
@@ -2264,12 +2388,19 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     if (inExtendedProtocol) {
       // A sync message is required when switching from extended protocol to a simple query protocol
       // See https://github.com/pgjdbc/pgjdbc/issues/3107
-      sendSync(false);
+      sendSync();
     }
 
-    String nativeSql = query.toString(
-        params,
-        SqlSerializationContext.of(getStandardConformingStrings(), false));
+    String nativeSql;
+    try {
+      nativeSql = query.toString(
+          params,
+          SqlSerializationContext.of(getStandardConformingStrings(), false));
+    } catch (Exception e) {
+      // Report it like a failed Bind, so the caller reads the replies to what was already sent.
+      Throwable cause = e.getCause();
+      throw new PGBindException(cause instanceof IOException ? (IOException) cause : new IOException(e));
+    }
 
     LOGGER.log(Level.FINEST, " FE=> SimpleQuery(query=\"{0}\")", nativeSql);
     Encoding encoding = pgStream.getEncoding();
@@ -2279,7 +2410,6 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     pgStream.sendInteger4(encoded.length + 4 + 1);
     pgStream.send(encoded);
     pgStream.sendChar(0);
-    pgStream.flush();
     pendingExecuteQueue.add(new ExecuteRequest(query, null, true));
     pendingDescribePortalQueue.add(query);
   }
@@ -2391,14 +2521,14 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     boolean doneAfterRowDescNoData = false;
 
     while (!endQuery) {
-      c = pgStream.receiveChar();
+      c = pgStream.receiveMessageType();
       switch (c) {
         case 'A': // Asynchronous Notify
           receiveAsyncNotify();
           break;
 
         case PgMessageType.PARSE_COMPLETE_RESPONSE: // Parse Complete (response to Parse)
-          pgStream.receiveInteger4(); // len, discarded
+          pgStream.receiveMessageLength("ParseComplete", 4, 4);
 
           SimpleQuery parsedQuery = pendingParseQueue.removeFirst();
           String parsedStatementName = parsedQuery.getStatementName();
@@ -2408,7 +2538,9 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         case PgMessageType.PARAMETER_DESCRIPTION_RESPONSE: {
-          pgStream.receiveInteger4(); // len, discarded
+          // 4 (length) + 2 (parameter count) + 4 per parameter.
+          int paramDescLen = pgStream.receiveMessageLength("ParameterDescription", 6,
+              MAX_PARAMETER_DESCRIPTION_LENGTH);
 
           LOGGER.log(Level.FINEST, " <=BE ParameterDescription");
 
@@ -2420,6 +2552,12 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           String origStatementName = describeData.statementName;
 
           int numParams = pgStream.receiveInteger2();
+          // The type OIDs are the whole body, so the count is determined by the length.
+          if (paramDescLen != 6 + 4 * numParams) {
+            throw pgStream.protocolViolation(GT.tr(
+                "ParameterDescription of {0} bytes does not hold exactly {1} parameter types.",
+                String.valueOf(paramDescLen), String.valueOf(numParams)));
+          }
 
           for (int i = 1; i <= numParams; i++) {
             int typeOid = pgStream.receiveInteger4();
@@ -2446,7 +2584,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         }
 
         case PgMessageType.BIND_COMPLETE_RESPONSE: // (response to Bind)
-          pgStream.receiveInteger4(); // len, discarded
+          pgStream.receiveMessageLength("BindComplete", 4, 4);
 
           Portal boundPortal = pendingBindQueue.removeFirst();
           LOGGER.log(Level.FINEST, " <=BE BindComplete [{0}]", boundPortal);
@@ -2455,12 +2593,12 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         case PgMessageType.CLOSE_COMPLETE_RESPONSE: // response to Close
-          pgStream.receiveInteger4(); // len, discarded
+          pgStream.receiveMessageLength("CloseComplete", 4, 4);
           LOGGER.log(Level.FINEST, " <=BE CloseComplete");
           break;
 
         case PgMessageType.NO_DATA_RESPONSE: // response to Describe
-          pgStream.receiveInteger4(); // len, discarded
+          pgStream.receiveMessageLength("NoData", 4, 4);
           LOGGER.log(Level.FINEST, " <=BE NoData");
 
           pendingDescribePortalQueue.removeFirst();
@@ -2483,7 +2621,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           // nb: this appears *instead* of CommandStatus.
           // Must be a SELECT if we suspended, so don't worry about it.
 
-          pgStream.receiveInteger4(); // len, discarded
+          pgStream.receiveMessageLength("PortalSuspended", 4, 4);
           LOGGER.log(Level.FINEST, " <=BE PortalSuspended");
 
           ExecuteRequest executeData = pendingExecuteQueue.removeFirst();
@@ -2518,6 +2656,17 @@ public class QueryExecutorImpl extends QueryExecutorBase {
               && (status.startsWith("DEALLOCATE ALL") || status.startsWith("DISCARD ALL"))) {
             deallocateEpoch++;
           }
+          if (isFlushCacheOnDdl()
+              && (status.startsWith("CREATE ")
+                  || status.startsWith("DROP ")
+                  || status.startsWith("ALTER "))) {
+            // DDL invalidates any server-side prepared plan that references
+            // the affected relation. Bump the epoch so the driver
+            // re-prepares matching statements on next use, instead of
+            // surfacing PostgreSQL's "cached plan must not change result
+            // type" to callers that don't opt into autosave=ALWAYS.
+            deallocateEpoch++;
+          }
 
           doneAfterRowDescNoData = false;
 
@@ -2536,11 +2685,27 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           }
           pgStream.clearMaxRowSizeBytes();
 
-          if (status.startsWith("SET")) {
+          // A successful SET/RESET that changes the session search_path makes any server-side
+          // prepared plan or catalog-name resolution cached under the previous path potentially
+          // stale, so bump the epoch to force a rebuild. The command tag is always upper-case
+          // ("SET"/"RESET"), but the user-supplied SQL may use any case, so the search_path token
+          // is matched case-insensitively.
+          // PostgreSQL 18+ reports search_path via ParameterStatus (GUC_REPORT), which
+          // receiveParameterStatus turns into a value-based invalidation covering SET, RESET,
+          // RESET ALL and changes the driver cannot see in the command tag (e.g. a SET inside
+          // PL/pgSQL). Once the server has reported search_path (it is then in the parameter status
+          // map) this scan is redundant, so skip it.
+          if ((status.startsWith("SET") || status.startsWith("RESET"))
+              && getParameterStatus("search_path") == null) {
             String nativeSql = currentQuery.getNativeQuery().nativeSql;
-            // Scan only the first 1024 characters to
-            // avoid big overhead for long queries.
-            if (nativeSql.lastIndexOf("search_path", 1024) != -1
+            // Scan only the first SEARCH_PATH_SCAN_LIMIT characters to avoid a big overhead for
+            // long queries.
+            boolean changesSearchPath =
+                containsIgnoreCase(nativeSql, "search_path", SEARCH_PATH_SCAN_LIMIT)
+                    // "RESET ALL" reverts every parameter, search_path included.
+                    || (status.startsWith("RESET")
+                        && containsIgnoreCase(nativeSql, "all", SEARCH_PATH_SCAN_LIMIT));
+            if (changesSearchPath
                 && !nativeSql.equals(lastSetSearchPathQuery)) {
               // Search path was changed, invalidate prepared statement cache
               lastSetSearchPathQuery = nativeSql;
@@ -2613,6 +2778,10 @@ public class QueryExecutorImpl extends QueryExecutorBase {
             }
           } catch (SQLException e) {
             handler.handleError(e);
+            if (pgStream.isBroken()) {
+              // The connection was dropped at the limit, so there is nothing left to read.
+              endQuery = true;
+            }
           }
           if (!noResults) {
             if (tuples == null) {
@@ -2653,7 +2822,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         case PgMessageType.EMPTY_QUERY_RESPONSE: { // Empty Query (end of Execute)
-          pgStream.receiveInteger4();
+          pgStream.receiveMessageLength("EmptyQueryResponse", 4, 4);
 
           LOGGER.log(Level.FINEST, " <=BE EmptyQuery");
 
@@ -2764,15 +2933,15 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           pgStream.sendInteger4(buf.length + 4 + 1);
           pgStream.send(buf);
           pgStream.sendChar(0);
-          pgStream.flush();
           sendSync(); // send sync message
-          skipMessage(); // skip the response message
+          pgStream.flush();
+          skipMessage("CopyInResponse", MAX_COPY_RESPONSE_LENGTH);
           break;
 
         case PgMessageType.COPY_OUT_RESPONSE:
           LOGGER.log(Level.FINEST, " <=BE CopyOutResponse");
 
-          skipMessage();
+          skipMessage("CopyOutResponse", MAX_COPY_RESPONSE_LENGTH);
           // In case of CopyOutResponse, we cannot abort data transfer,
           // so just throw an error and ignore CopyData messages
           handler.handleError(
@@ -2781,30 +2950,49 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           break;
 
         case PgMessageType.COPY_DONE:
-          skipMessage();
+          skipMessage("CopyDone", PGStream.MAX_SMALL_MESSAGE_LENGTH);
           LOGGER.log(Level.FINEST, " <=BE CopyDone");
           break;
 
         case PgMessageType.COPY_DATA:
-          skipMessage();
+          skipMessage("CopyData", PGStream.MAX_MESSAGE_LENGTH);
           LOGGER.log(Level.FINEST, " <=BE CopyData");
           break;
 
         default:
-          throw new IOException("Unexpected packet type: " + c);
+          throw pgStream.protocolViolation("Unexpected packet type: " + c);
       }
 
     }
   }
 
   /**
+   * Tells whether {@code needle} occurs in {@code sql} using ASCII case-insensitive matching,
+   * starting at any offset in {@code [0, scanLimit]}. The scan is bounded so long statements are not
+   * scanned in full, and it avoids allocating a lower-cased copy of the statement on the execute
+   * path.
+   *
+   * @param sql the statement text to scan
+   * @param needle the lower-case token to look for
+   * @param scanLimit the highest start offset that is examined
+   * @return {@code true} if the token is found within the scanned range
+   */
+  private static boolean containsIgnoreCase(String sql, String needle, int scanLimit) {
+    int last = Math.min(scanLimit, sql.length() - needle.length());
+    for (int i = 0; i <= last; i++) {
+      if (sql.regionMatches(true, i, needle, 0, needle.length())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Ignore the response message by reading the message length and skipping over those bytes in the
    * communication stream.
    */
-  private void skipMessage() throws IOException {
-    int len = pgStream.receiveInteger4();
-
-    assert len >= 4 : "Length from skip message must be at least 4 ";
+  private void skipMessage(String packetName, int maxLength) throws IOException {
+    int len = pgStream.receiveMessageLength(packetName, 4, maxLength);
 
     // skip len-4 (length includes the 4 bytes for message length itself
     pgStream.skip(len - 4);
@@ -2836,6 +3024,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
         sendExecute(query, portal, fetchSize);
         sendSync();
+        pgStream.flush();
 
         processResults(handler, 0, adaptiveFetch);
         estimatedReceiveBufferBytes = 0;
@@ -2844,6 +3033,10 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         handler.handleError(
             new PSQLException(GT.tr("An I/O error occurred while sending to the backend."),
                 PSQLState.CONNECTION_FAILURE, e));
+      } catch (Throwable e) {
+        // The send buffer can hold part of a message, or the reply can be partly unread.
+        abort();
+        throw e;
       }
 
       handler.handleCompletion();
@@ -2896,8 +3089,15 @@ public class QueryExecutorImpl extends QueryExecutorBase {
    * Receive the field descriptions from the back end.
    */
   private Field[] receiveFields() throws IOException {
-    pgStream.receiveInteger4(); // MESSAGE SIZE
+    // 4 (length) + 2 (field count), then one field description each.
+    int len = pgStream.receiveMessageLength("RowDescription", 6, PGStream.MAX_MESSAGE_LENGTH);
     int size = pgStream.receiveInteger2();
+    // Without this a short message reads its field descriptions out of what follows it.
+    if (len - 6 < MIN_FIELD_DESCRIPTION_LENGTH * size) {
+      throw pgStream.protocolViolation(GT.tr(
+          "RowDescription of {0} bytes cannot hold {1} field descriptions.",
+          String.valueOf(len), String.valueOf(size)));
+    }
     Field[] fields = new Field[size];
 
     if (LOGGER.isLoggable(Level.FINEST)) {
@@ -2909,7 +3109,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
       int tableOid = pgStream.receiveInteger4();
       short positionInTable = (short) pgStream.receiveInteger2();
       int typeOid = pgStream.receiveInteger4();
-      int typeLength = pgStream.receiveInteger2();
+      short typeLength = (short) pgStream.receiveInteger2();
       int typeModifier = pgStream.receiveInteger4();
       int formatType = pgStream.receiveInteger2();
       fields[i] = new Field(columnLabel,
@@ -2923,8 +3123,8 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   }
 
   private void receiveAsyncNotify() throws IOException {
-    int len = pgStream.receiveInteger4(); // MESSAGE SIZE
-    assert len > 4 : "Length for AsyncNotify must be at least 4";
+    pgStream.receiveMessageLength("NotificationResponse", 10,
+        PGStream.MAX_BUFFERED_MESSAGE_LENGTH);
 
     int pid = pgStream.receiveInteger4();
     String msg = pgStream.receiveCanonicalString();
@@ -2942,10 +3142,13 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     // so, append messages to a string buffer and keep processing
     // check at the bottom to see if we need to throw an exception
 
-    int elen = pgStream.receiveInteger4();
-    assert elen > 4 : "Error response length must be greater than 4";
+    int elen = pgStream.receiveMessageLength("ErrorResponse", 5, PGStream.MAX_MESSAGE_LENGTH);
 
-    EncodingPredictor.DecodeResult totalMessage = pgStream.receiveErrorString(elen - 4);
+    // A body past the buffer maximum is truncated there and the rest drained. The fields before
+    // the truncation point are kept, later ones such as the query text are lost.
+    int body = Math.min(elen, PGStream.MAX_BUFFERED_MESSAGE_LENGTH) - 4;
+    EncodingPredictor.DecodeResult totalMessage = pgStream.receiveErrorString(body);
+    pgStream.skip(elen - 4 - body);
     ServerErrorMessage errorMsg = new ServerErrorMessage(totalMessage);
 
     if (LOGGER.isLoggable(Level.FINEST)) {
@@ -2962,10 +3165,13 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   }
 
   private SQLWarning receiveNoticeResponse() throws IOException {
-    int nlen = pgStream.receiveInteger4();
-    assert nlen > 4 : "Notice Response length must be greater than 4";
+    int nlen = pgStream.receiveMessageLength("NoticeResponse", 5, PGStream.MAX_MESSAGE_LENGTH);
 
-    ServerErrorMessage warnMsg = new ServerErrorMessage(pgStream.receiveString(nlen - 4));
+    // Truncated like ErrorResponse, with the same tolerant decoding so a multibyte character
+    // split by the truncation does not fail the read.
+    int body = Math.min(nlen, PGStream.MAX_BUFFERED_MESSAGE_LENGTH) - 4;
+    ServerErrorMessage warnMsg = new ServerErrorMessage(pgStream.receiveErrorString(body));
+    pgStream.skip(nlen - 4 - body);
 
     if (LOGGER.isLoggable(Level.FINEST)) {
       LOGGER.log(Level.FINEST, " <=BE NoticeResponse({0})", warnMsg.toString());
@@ -2975,8 +3181,8 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   }
 
   private String receiveCommandStatus() throws IOException {
-    // TODO: better handle the msg len
-    int len = pgStream.receiveInteger4();
+    int len = pgStream.receiveMessageLength("CommandComplete", 5,
+        PGStream.MAX_SMALL_MESSAGE_LENGTH);
     // read len -5 bytes (-4 for len and -1 for trailing \0)
     String status = pgStream.receiveString(len - 5);
     // now read and discard the trailing \0
@@ -3001,9 +3207,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
   }
 
   private void receiveRFQ() throws IOException {
-    if (pgStream.receiveInteger4() != 5) {
-      throw new IOException("unexpected length of ReadyForQuery message");
-    }
+    pgStream.receiveMessageLength("ReadyForQuery", 5, 5);
 
     char tStatus = (char) pgStream.receiveChar();
     if (LOGGER.isLoggable(Level.FINEST)) {
@@ -3024,7 +3228,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
         setTransactionState(TransactionState.FAILED);
         break;
       default:
-        throw new IOException(
+        throw pgStream.protocolViolation(
             "unexpected transaction state in ReadyForQuery message: " + (int) tStatus);
     }
   }
@@ -3037,7 +3241,7 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
   public void readStartupMessages() throws IOException, SQLException {
     for (int i = 0; i < 1000; i++) {
-      int beresp = pgStream.receiveChar();
+      int beresp = pgStream.receiveMessageType();
       switch (beresp) {
         case PgMessageType.READY_FOR_QUERY_RESPONSE:
           receiveRFQ();
@@ -3046,7 +3250,8 @@ public class QueryExecutorImpl extends QueryExecutorBase {
 
         case PgMessageType.BACKEND_KEY_DATA_RESPONSE:
           // BackendKeyData
-          int msgLen = pgStream.receiveInteger4();
+          int msgLen = pgStream.receiveMessageLength("BackendKeyData", 8,
+              PGStream.MAX_SMALL_MESSAGE_LENGTH);
           int pid = pgStream.receiveInteger4();
           int keyLen = msgLen - 8;
           byte[] ckey;
@@ -3094,17 +3299,20 @@ public class QueryExecutorImpl extends QueryExecutorBase {
           if (LOGGER.isLoggable(Level.FINEST)) {
             LOGGER.log(Level.FINEST, "  invalid message type={0}", (char) beresp);
           }
+          pgStream.setBroken();
           throw new PSQLException(GT.tr("Protocol error.  Session setup failed."),
               PSQLState.PROTOCOL_VIOLATION);
       }
     }
+    pgStream.setBroken();
     throw new PSQLException(GT.tr("Protocol error.  Session setup failed."),
         PSQLState.PROTOCOL_VIOLATION);
   }
 
   public void receiveParameterStatus() throws IOException, SQLException {
     // ParameterStatus
-    pgStream.receiveInteger4(); // MESSAGE SIZE
+    // 4 (length) + a terminator for each of the two strings.
+    pgStream.receiveMessageLength("ParameterStatus", 6, PGStream.MAX_BUFFERED_MESSAGE_LENGTH);
     final String name = pgStream.receiveCanonicalStringIfPresent();
     final String value = pgStream.receiveCanonicalStringIfPresent();
 
@@ -3115,6 +3323,20 @@ public class QueryExecutorImpl extends QueryExecutorBase {
     // if the name is empty, there is nothing to do
     if (name.isEmpty()) {
       return;
+    }
+
+    if ("search_path".equals(name)) {
+      // PostgreSQL 18 and later report search_path changes to the client (GUC_REPORT) wherever the
+      // change happens, including inside PL/pgSQL or a function. Invalidate the server-prepared
+      // statement cache only when the value actually changes -- compared against the previously
+      // reported value, which is still in the parameter status map until onParameterStatus updates
+      // it below -- so the next execution re-prepares against the new path. The first report just
+      // records the baseline; from then on the SET/RESET command-tag scan in processResults is
+      // skipped in favour of this report.
+      String previousSearchPath = getParameterStatus(name);
+      if (previousSearchPath != null && !previousSearchPath.equals(value)) {
+        deallocateEpoch++;
+      }
     }
 
     // Update client-visible parameter status map for getParameterStatuses()

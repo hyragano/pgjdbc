@@ -4,6 +4,12 @@ set -euo pipefail
 . /custom/scripts/common.sh
 
 main () {
+    # The official postgres image exports PG_MAJOR; the from-source image does
+    # not. Derive a bare integer major from the server binary when unset so the
+    # version checks below (and the upstream docker-entrypoint.sh) work.
+    : "${PG_MAJOR:=$(postgres --version | grep -oE '[0-9]+' | head -n1)}"
+    export PG_MAJOR
+
     # Make a copy of certdir so we can edit the files
     cp -r /custom/certdir /home/certdir
     chown postgres:postgres /home/certdir/*.key
@@ -32,6 +38,10 @@ main () {
 
     if is_option_disabled "${TRACK_COUNTS}"; then
         add_pg_opt "-c track_counts=off"
+    fi
+
+    if is_option_disabled "${STANDARD_CONFORMING_STRINGS}"; then
+        add_pg_opt "-c standard_conforming_strings=off"
     fi
 
     # Customize pg_hba.conf

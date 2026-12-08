@@ -6,13 +6,60 @@ weight: 1
 toc: true
 aliases:
     - "/documentation/head/setup.html"
+    - "/documentation/head/classpath.html"
+    - "/documentation/head/prepare.html"
+    - "/documentation/head/your-database.html"
+    - "/documentation/80/setup.html"
+    - "/documentation/80/classpath.html"
+    - "/documentation/80/prepare.html"
+    - "/documentation/80/your-database.html"
+    - "/documentation/81/setup.html"
+    - "/documentation/81/classpath.html"
+    - "/documentation/81/prepare.html"
+    - "/documentation/81/your-database.html"
+    - "/documentation/82/setup.html"
+    - "/documentation/82/classpath.html"
+    - "/documentation/82/prepare.html"
+    - "/documentation/82/your-database.html"
+    - "/documentation/83/setup.html"
+    - "/documentation/83/classpath.html"
+    - "/documentation/83/prepare.html"
+    - "/documentation/83/your-database.html"
+    - "/documentation/84/setup.html"
+    - "/documentation/84/classpath.html"
+    - "/documentation/84/prepare.html"
+    - "/documentation/84/your-database.html"
+    - "/documentation/85/setup.html"
+    - "/documentation/85/classpath.html"
+    - "/documentation/85/prepare.html"
+    - "/documentation/85/your-database.html"
+    - "/documentation/90/setup.html"
+    - "/documentation/90/classpath.html"
+    - "/documentation/90/prepare.html"
+    - "/documentation/90/your-database.html"
+    - "/documentation/91/setup.html"
+    - "/documentation/91/classpath.html"
+    - "/documentation/91/prepare.html"
+    - "/documentation/91/your-database.html"
+    - "/documentation/92/setup.html"
+    - "/documentation/92/classpath.html"
+    - "/documentation/92/prepare.html"
+    - "/documentation/92/your-database.html"
+    - "/documentation/93/setup.html"
+    - "/documentation/93/classpath.html"
+    - "/documentation/93/prepare.html"
+    - "/documentation/93/your-database.html"
+    - "/documentation/94/setup.html"
+    - "/documentation/94/classpath.html"
+    - "/documentation/94/prepare.html"
+    - "/documentation/94/your-database.html"
 ---
 
 This section describes the steps you need to take before you can write or run programs that use the JDBC interface.
 
 ## Getting the Driver
 
-Precompiled versions of the driver can be downloaded from the [PostgreSQL® JDBC web site](https://jdbc.postgresql.org).
+Precompiled versions of the driver can be downloaded from the [PostgreSQL® JDBC web site](/).
 
 Alternatively you can build the driver from source, but you should only need to do this if you are making changes to the source code. To build the JDBC driver, you need gradle and a JDK (currently at least jdk1.8).
 
@@ -37,7 +84,7 @@ when building pgJDBC for distributions, the pgJDBC Gradle build provides a conve
 The Maven-based project contains a version of the JDBC driver with complete functionality, which can be used in production and is still validly buildable
 within the Maven build environment.
 
-The Maven-based project is created with **`gradlew -d :postgresql:sourceDistribution -Prelease -Psigning.gpg.enabled=OFF`**.
+The Maven-based project is created with **`gradlew -d :postgresql:sourceDistribution -Prelease -Psigning.pgp.enabled=OFF`**.
 The produced `*-src.tar.gz` can be then found in `pgjdbc/build/distributions/` directory. JDBC driver can be built from the Maven-based project with **mvn package** or,
 when the tests are to be skipped, with **`mvn -DskipTests package`**.
 

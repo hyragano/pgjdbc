@@ -34,6 +34,8 @@ import org.postgresql.jdbc.SslNegotiation;
 import org.postgresql.plugin.AuthenticationRequestType;
 import org.postgresql.ssl.MakeSSL;
 import org.postgresql.sspi.ISSPIClient;
+import org.postgresql.util.ClassLoaderStrategy;
+import org.postgresql.util.ClassUtils;
 import org.postgresql.util.GT;
 import org.postgresql.util.HostSpec;
 import org.postgresql.util.MD5Digest;
@@ -76,7 +78,14 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     private final String key;
     private final String value;
 
-    StartupParam(String key, String value) {
+    StartupParam(String key, String value) throws PSQLException {
+      // A NUL would end the value early and turn the rest into further parameters. The server
+      // keeps the last assignment of a name, so an injected one overrides what came before.
+      if (key.indexOf(0) >= 0 || value.indexOf(0) >= 0) {
+        throw new PSQLException(
+            GT.tr("The startup parameter {0} must not contain a NUL character.", key),
+            PSQLState.INVALID_PARAMETER_VALUE);
+      }
       this.key = key;
       this.value = value;
     }
@@ -120,8 +129,8 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
       @Nullable String spnServiceClass,
       boolean enableNegotiate) {
     try {
-      @SuppressWarnings("unchecked")
-      Class<ISSPIClient> c = (Class<ISSPIClient>) Class.forName("org.postgresql.sspi.SSPIClient");
+      Class<? extends ISSPIClient> c = ClassUtils.forName("org.postgresql.sspi.SSPIClient",
+          ISSPIClient.class, ClassLoaderStrategy.DRIVER, ConnectionFactoryImpl.class.getClassLoader());
       return c.getDeclaredConstructor(PGStream.class, String.class, boolean.class)
           .newInstance(pgStream, spnServiceClass, enableNegotiate);
     } catch (Exception e) {
@@ -186,7 +195,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
    * Uses {@link System#nanoTime()} for monotonic elapsed-time measurement.
    *
    * @param connectTimeoutMs the original connect timeout in milliseconds, or 0 for no timeout
-   * @param startNanos the {@link System#nanoTime()} value when the connection attempt began
+   * @param startNanos the {@link System#nanoTime()} value when the attempt on the current host began
    * @return remaining time in millis, or 0 if no timeout was set. If the deadline has passed,
    *         returns 1 (minimum positive timeout) so the attempt fails quickly.
    */
@@ -307,6 +316,17 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
       doAuthentication(newStream, hostSpec.getHost(), user, info);
 
       return newStream;
+    } catch (IOException e) {
+      // A refused length is a protocol violation, not a transport failure. Reporting it as one
+      // excludes it from the sslMode=allow/prefer retry below, which is for a peer that dropped
+      // the connection.
+      boolean broken = newStream.isBroken();
+      closeStream(newStream, e);
+      if (broken) {
+        throw new PSQLException(GT.tr("Protocol error.  Session setup failed."),
+            PSQLState.PROTOCOL_VIOLATION, e);
+      }
+      throw e;
     } catch (Exception e) {
       closeStream(newStream, e);
       throw e;
@@ -318,8 +338,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     SslMode sslMode = SslMode.of(info);
     GSSEncMode gssEncMode = GSSEncMode.of(info);
 
-    int connectTimeoutMs = PGProperty.CONNECT_TIMEOUT.getInt(info) * 1000;
-    long startNanos = System.nanoTime();
+    final int connectTimeoutMs = PGProperty.CONNECT_TIMEOUT.getInt(info) * 1000;
 
     HostRequirement targetServerType;
     String targetServerTypeStr = castNonNull(PGProperty.TARGET_SERVER_TYPE.getOrDefault(info));
@@ -359,6 +378,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
       // Establish a connection.
       //
 
+      final long startNanos = System.nanoTime();
       PGStream newStream = null;
       try {
         try {
@@ -453,7 +473,8 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
         PSQLState.CONNECTION_UNABLE_TO_CONNECT);
   }
 
-  private static List<StartupParam> getParametersForStartup(String user, String database, Properties info) {
+  private static List<StartupParam> getParametersForStartup(String user, String database,
+      Properties info) throws PSQLException {
     List<StartupParam> paramList = new ArrayList<>();
     paramList.add(new StartupParam("user", user));
     paramList.add(new StartupParam("database", database));
@@ -565,10 +586,10 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     // attempt to acquire a GSS encrypted connection
     LOGGER.log(Level.FINEST, " FE=> GSSENCRequest");
 
-    int gssTimeout = PGProperty.SSL_RESPONSE_TIMEOUT.getInt(info);
+    int gssTimeout = PGProperty.GSS_RESPONSE_TIMEOUT.getInt(info);
     int currentTimeout = pgStream.getNetworkTimeout();
 
-    // if the current timeout is less than sslTimeout then
+    // if the current timeout is less than gssTimeout then
     // use the smaller timeout. We could do something tricky
     // here to not set it in that case but this is pretty readable
     if (currentTimeout > 0 && currentTimeout < gssTimeout) {
@@ -582,7 +603,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     pgStream.sendInteger2(1234);
     pgStream.sendInteger2(5680);
     pgStream.flush();
-    // Now get the response from the backend, one of N, E, S.
+    // Now get the response from the backend, one of N, E, S. A bare byte, not a message.
     int beresp = pgStream.receiveChar();
     pgStream.setNetworkTimeout(currentTimeout);
     switch (beresp) {
@@ -676,7 +697,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     pgStream.sendInteger2(5679);
     pgStream.flush();
 
-    // Now get the response from the backend, one of N, E, S.
+    // Now get the response from the backend, one of N, E, S. A bare byte, not a message.
     int beresp = pgStream.receiveChar();
     pgStream.setNetworkTimeout(currentTimeout);
 
@@ -798,15 +819,41 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
     @Nullable EnumSet<AuthMethod> authMethods = AuthMethod.parseRequireAuth(requireAuth);
 
     try {
+      int messages = 0;
       authloop: while (true) {
-        int beresp = pgStream.receiveChar();
+        // Nothing else bounds this loop. Without it a server could send
+        // AuthenticationCleartextPassword any number of times and get a password each time.
+        if (++messages > PGStream.MAX_AUTH_ROUND_TRIPS) {
+          pgStream.setBroken();
+          throw new PSQLException(GT.tr(
+              "Backend sent more than {0} messages without finishing authentication.",
+              PGStream.MAX_AUTH_ROUND_TRIPS), PSQLState.PROTOCOL_VIOLATION);
+        }
+        int beresp = pgStream.receiveMessageType();
 
         switch (beresp) {
           case PgMessageType.NEGOTIATE_PROTOCOL_RESPONSE:  // Negotiate Protocol Version
-            // read the length and ignore it.
-            pgStream.receiveInteger4();
+            // 4 (length) + 4 (protocol version) + 4 (option count), then a terminator each.
+            int negotiateLen = pgStream.receiveMessageLength("NegotiateProtocolVersion", 12,
+                PGStream.MAX_SMALL_MESSAGE_LENGTH);
             protocol = pgStream.receiveInteger4();
             int numOptionsNotRecognized = pgStream.receiveInteger4();
+            // The count is the number of unrecognized protocol options whose NUL-terminated
+            // names follow. It cannot be negative or exceed the remaining message bytes.
+            if (numOptionsNotRecognized < 0 || numOptionsNotRecognized > negotiateLen - 12) {
+              pgStream.setBroken();
+              throw new PSQLException(GT.tr(
+                  "Backend reported {0} unrecognized options in a message of {1} bytes.",
+                  String.valueOf(numOptionsNotRecognized), String.valueOf(negotiateLen)),
+                  PSQLState.PROTOCOL_VIOLATION);
+            }
+            // With no options the message is exactly its fixed part.
+            if (numOptionsNotRecognized == 0 && negotiateLen != 12) {
+              pgStream.setBroken();
+              throw new PSQLException(GT.tr(
+                  "Backend sent a {0} byte NegotiateProtocolVersion with no unrecognized options.",
+                  String.valueOf(negotiateLen)), PSQLState.PROTOCOL_VIOLATION);
+            }
             if (numOptionsNotRecognized > 0) {
               // do not connect and throw an error
               String errorMessage = "Protocol error, received invalid options: ";
@@ -827,7 +874,10 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
             // The most common one to be thrown here is:
             // "User authentication failed"
             //
-            int elen = pgStream.receiveInteger4();
+            // Read before authentication, so this limit is what bounds a hostile server's
+            // allocation.
+            int elen = pgStream.receiveMessageLength("ErrorResponse", 5,
+                PGStream.MAX_PRE_AUTH_MESSAGE_LENGTH);
 
             ServerErrorMessage errorMsg =
                 new ServerErrorMessage(pgStream.receiveErrorString(elen - 4));
@@ -836,8 +886,10 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
 
           case PgMessageType.AUTHENTICATION_RESPONSE:
             // Authentication request.
-            // Get the message length
-            int msgLen = pgStream.receiveInteger4();
+            // Get the message length. Read before authentication, so this small limit is what
+            // bounds a hostile server's allocation.
+            int msgLen = pgStream.receiveMessageLength("AuthenticationRequest", 8,
+                PGStream.MAX_SMALL_MESSAGE_LENGTH);
 
             // Get the type of request
             int areq = pgStream.receiveInteger4();
@@ -996,6 +1048,12 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
 
               case AUTH_REQ_SASL:
                 AuthMethod.checkAuth(authMethods, AuthMethod.SCRAM_SHA_256);
+                // Each new exchange derives the salted password again, so refuse a repeat as libpq does.
+                if (scramAuthenticator != null) {
+                  throw new PSQLException(
+                      GT.tr("Backend sent a duplicate SASL authentication request."),
+                      PSQLState.PROTOCOL_VIOLATION);
+                }
                 int scramMaxIterations = PGProperty.SCRAM_MAX_ITERATIONS.getInt(info);
                 if (scramMaxIterations < 0) {
                   throw new PSQLException(
@@ -1055,6 +1113,7 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
             break;
 
           default:
+            pgStream.setBroken();
             throw new PSQLException(GT.tr("Protocol error.  Session setup failed."),
                 PSQLState.PROTOCOL_VIOLATION);
         }

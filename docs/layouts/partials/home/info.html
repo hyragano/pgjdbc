@@ -14,16 +14,27 @@
         <h2>
             Latest Releases
         </h2>
+        {{- $homeReleaseCount := 5 }}
+        {{- $rel := partialCached "releases.html" site }}
+        {{- with $rel.current }}
         <p>
-            Current release is 42.7.11 This is a security and maintenance release. This fixes a SCRAM PBKDF2 iteration DoS vulnerability (CVE-2026-42198), adds the require_auth connection property, and includes numerous bug fixes.
-            See the <a href="https://jdbc.postgresql.org/changelogs/2026-04-28-42/">Changelog</a> for details
+            Current release is {{ .version }}.
+            {{- with .page.Params.summary }} {{ . }}{{ end }}
+            See the <a href="{{ .page.RelPermalink }}">Changelog</a> for details
         </p>
         <ul role="list">
-            {{ range $.Site.Data.homepagedata.info }}
+            {{ range first $homeReleaseCount $rel.releases }}
             <li role="listitem">
-                <strong>{{ .version }}</strong> · {{ .date }} · <a href="{{ .url }}">Notes</a>
+                {{- $date := .page.Date.Format "2 January 2006" }}
+                <strong>{{ .version }}</strong> &middot; {{ $date }} &middot;
+                {{- " " }}<a href="{{ .page.RelPermalink }}">Notes</a>
             </li>
             {{ end}}
         </ul>
+        <p>
+            {{- $changelogs := (site.GetPage "/changelogs").RelPermalink }}
+            <a href="{{ $changelogs }}">All changelogs</a>
+        </p>
+        {{- end }}
     </article>
 </section>
